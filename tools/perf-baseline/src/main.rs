@@ -348,7 +348,7 @@ fn measure_cpu_scaling(daemon: &Path, interval_seconds: u64) -> Result<()> {
         "\nIdle daemon CPU over {:.1}s (process CPU percentage)",
         interval.as_secs_f64()
     );
-    println!("  sessions | cpu % | threads | fds");
+    println!("  sessions | cpu % | threads | fds | raw ticks");
     for count in [0, 1, 10, 20] {
         let process = DaemonProcess::start(daemon)?;
         for _ in 0..count {
@@ -360,12 +360,11 @@ fn measure_cpu_scaling(daemon: &Path, interval_seconds: u64) -> Result<()> {
         thread::sleep(interval);
         let after = read_process(process.pid())?;
         let elapsed = started.elapsed().as_secs_f64();
-        let cpu_seconds =
-            after.cpu_ticks.saturating_sub(before.cpu_ticks) as f64 / ticks_per_second;
-        let cpu_percent = cpu_seconds / elapsed * 100.0;
+        let cpu_ticks = after.cpu_ticks.saturating_sub(before.cpu_ticks);
+        let cpu_display = format_cpu_usage(cpu_ticks, elapsed, ticks_per_second);
         println!(
-            "  {:>8} | {:>5.3} | {:>7} | {:>3}",
-            count, cpu_percent, after.threads, after.fds
+            "  {:>8} | {:>8} | {:>7} | {:>3} | {:>9}",
+            count, cpu_display, after.threads, after.fds, cpu_ticks
         );
     }
     Ok(())
@@ -1040,7 +1039,7 @@ fn wait_for_deltas(
                 current_revision, ..
             } if *current_revision > from_revision => return Ok(response),
             DeltaSyncResponse::SnapshotRequired { .. } => return Ok(response),
-            _ if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+            _ if Instant::now() < deadline => thread::yield_now(),
             _ => return Err("delta did not become available before timeout".into()),
         }
     }
@@ -1062,7 +1061,9 @@ fn wait_for_marker(
         if Instant::now() >= deadline {
             return Err(format!("marker {marker:?} was not visible before timeout").into());
         }
-        thread::sleep(Duration::from_millis(5));
+        // The snapshot request itself is the synchronization point. Yield instead of sleeping
+        // on a fixed timer so the latency result is not quantized by a multi-millisecond poll.
+        thread::yield_now();
     }
 }
 
@@ -1324,6 +1325,16 @@ fn percentile(values: &[f64], rank: f64) -> f64 {
     sorted[index.min(sorted.len() - 1)]
 }
 
+fn format_cpu_usage(cpu_ticks: u64, elapsed_seconds: f64, ticks_per_second: f64) -> String {
+    let resolution = 100.0 / (ticks_per_second * elapsed_seconds.max(f64::EPSILON));
+    if cpu_ticks == 0 {
+        format!("<{resolution:.3}%")
+    } else {
+        let cpu_percent = cpu_ticks as f64 / ticks_per_second / elapsed_seconds * 100.0;
+        format!("{cpu_percent:.3}%")
+    }
+}
+
 fn clock_ticks_per_second() -> f64 {
     command_output("getconf", &["CLK_TCK"])
         .parse::<f64>()
@@ -1353,4 +1364,15 @@ fn unique_suffix() -> String {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos().to_string())
         .unwrap_or_else(|_| "0".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_cpu_usage;
+
+    #[test]
+    fn cpu_usage_reports_tick_resolution_instead_of_false_zero() {
+        assert_eq!(format_cpu_usage(0, 1.0, 100.0), "<1.000%");
+        assert_eq!(format_cpu_usage(1, 1.0, 100.0), "1.000%");
+    }
 }

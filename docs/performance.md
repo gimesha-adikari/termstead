@@ -51,19 +51,26 @@ included in the daemon-side scaling calculation. `/proc/<pid>/smaps_rollup` is p
 graceful `/proc/<pid>/status` RSS fallback.
 
 CPU is process CPU time over a fixed wall interval. `/proc/<pid>/stat` user and system ticks are
-converted using `getconf CLK_TCK`, with 100 ticks/second as a fallback. Thread and file-descriptor
-counts are sampled from the daemon process and are recorded because the current design uses one
-Alacritty event-loop thread per live session.
+converted using `getconf CLK_TCK`, with 100 ticks/second as a fallback. Because procfs CPU values
+are integral ticks, the harness reports `< measurement resolution` when the interval contains zero
+ticks and also prints the raw tick delta; a one-second interval at 100 Hz has 1% resolution. Thread
+and file-descriptor counts are sampled from the daemon process and are recorded because the current
+design uses one Alacritty event-loop thread per live session.
 
 The deterministic output helper emits ASCII, ANSI-colored, Unicode/combining, or long-line
 records. Its requested byte count is a lower bound because records are written as complete
 patterns. Throughput ends when a marker is visible in an authoritative snapshot; it therefore
 includes PTY delivery, parsing, state observation, and IPC polling, not GUI rendering or frame
-latency.
+latency. Marker waits use repeated snapshot requests with thread yielding rather than a fixed
+multi-millisecond sleep, so the result is not intentionally quantized by a timer. It still includes
+the snapshot request/serialization round trip and is not intrinsic parser-only latency.
 
 The current delta journal remains bounded by the production limits of 256 entries and 8 MiB of
 cached postcard-encoded bodies. The harness exercises current, available-chain, and eviction
-responses, while the existing unit tests assert the logical limits directly.
+responses, while the existing unit tests assert the logical limits directly. Alacritty's current
+`Config::default()` also bounds live scrollback to 10,000 lines; Termstead does not override that
+setting in Phase 1C. The byte cost of those cells is workload-dependent, so RSS can grow while the
+bounded history fills even though the line count is capped.
 
 ## Targets and status policy
 

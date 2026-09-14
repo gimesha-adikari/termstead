@@ -237,3 +237,28 @@ fn exited_session_is_reclaimed_without_breaking_list() {
     assert!(final_threads <= baseline_threads + 5);
     assert!(final_fds <= baseline_fds + 3);
 }
+
+#[test]
+fn exited_session_retains_final_snapshot_after_engine_cleanup() {
+    let process = DaemonProcess::start();
+    let session_id = process.create_session();
+    let mut client = process.client();
+    let attachment = attach(&mut client, session_id);
+    acquire(&mut client, session_id, attachment.attachment_id);
+    send_text(
+        &mut client,
+        session_id,
+        attachment.attachment_id,
+        "printf 'final-exit-snapshot-marker\\n'; exit\n",
+    );
+    drop(client);
+
+    let snapshot = support::wait_for_text(&process, session_id, "final-exit-snapshot-marker");
+    assert!(snapshot_text(&snapshot).contains("final-exit-snapshot-marker"));
+    assert!(
+        snapshot
+            .rows
+            .iter()
+            .all(|row| { row.len() == usize::from(snapshot.size.columns) })
+    );
+}
