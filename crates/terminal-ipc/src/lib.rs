@@ -15,6 +15,9 @@ pub const PROTOCOL_MINOR: u16 = 0;
 pub const MAX_FRAME_BODY: usize = 16 * 1024 * 1024;
 pub const FRAME_HEADER_LEN: usize = 20;
 
+/// The client and daemon both support the Phase 1A request/recovery delta path.
+pub const CAP_RENDER_DELTA_V1: u64 = 1 << 0;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FrameHeader {
     pub magic: u32,
@@ -181,9 +184,12 @@ pub enum MessageKind {
     ResizeResponse = 33,
     SnapshotRequest = 40,
     SnapshotResponse = 41,
+    RequestDeltasRequest = 42,
+    RequestDeltasResponse = 43,
     ChildExitedEvent = 50,
     TitleChangedEvent = 51,
     BellEvent = 52,
+    RenderDeltaEvent = 53,
 }
 
 impl TryFrom<u16> for MessageKind {
@@ -212,9 +218,12 @@ impl TryFrom<u16> for MessageKind {
             33 => Self::ResizeResponse,
             40 => Self::SnapshotRequest,
             41 => Self::SnapshotResponse,
+            42 => Self::RequestDeltasRequest,
+            43 => Self::RequestDeltasResponse,
             50 => Self::ChildExitedEvent,
             51 => Self::TitleChangedEvent,
             52 => Self::BellEvent,
+            53 => Self::RenderDeltaEvent,
             _ => return Err(UnknownMessageKind(value)),
         };
         Ok(kind)
@@ -284,6 +293,7 @@ pub struct Client {
     reader: UnixStream,
     writer: UnixStream,
     next_request_id: u64,
+    daemon_capabilities: u64,
 }
 
 impl Client {
@@ -294,6 +304,7 @@ impl Client {
             reader: stream,
             writer,
             next_request_id: 1,
+            daemon_capabilities: 0,
         };
         client.handshake()?;
         Ok(client)
@@ -305,7 +316,7 @@ impl Client {
             protocol_minor: PROTOCOL_MINOR,
             client_version: env!("CARGO_PKG_VERSION").to_owned(),
             minimum_daemon_minor: PROTOCOL_MINOR,
-            capabilities: 0,
+            capabilities: CAP_RENDER_DELTA_V1,
         };
         write_message(
             &mut self.writer,
@@ -335,9 +346,15 @@ impl Client {
                     actual: kind,
                 });
             }
-            let _: DaemonHello = decode_body(&frame.body)?;
+            let daemon_hello: DaemonHello = decode_body(&frame.body)?;
+            self.daemon_capabilities = daemon_hello.capabilities;
             return Ok(());
         }
+    }
+
+    #[must_use]
+    pub fn daemon_capabilities(&self) -> u64 {
+        self.daemon_capabilities
     }
 
     pub fn request<Req: Serialize, Resp: DeserializeOwned>(
@@ -472,5 +489,29 @@ mod tests {
         .unwrap();
         let frame = read_frame(&mut Cursor::new(bytes)).unwrap();
         assert_eq!(frame.header.request_id, 123);
+    }
+
+    #[test]
+    fn render_delta_message_ids_are_stable() {
+        assert_eq!(MessageKind::RequestDeltasRequest as u16, 42);
+        assert_eq!(MessageKind::RequestDeltasResponse as u16, 43);
+        assert_eq!(MessageKind::RenderDeltaEvent as u16, 53);
+        assert_eq!(
+            MessageKind::try_from(42).unwrap(),
+            MessageKind::RequestDeltasRequest
+        );
+        assert_eq!(
+            MessageKind::try_from(43).unwrap(),
+            MessageKind::RequestDeltasResponse
+        );
+        assert_eq!(
+            MessageKind::try_from(53).unwrap(),
+            MessageKind::RenderDeltaEvent
+        );
+    }
+
+    #[test]
+    fn render_delta_capability_is_a_single_stable_bit() {
+        assert_eq!(CAP_RENDER_DELTA_V1, 1);
     }
 }

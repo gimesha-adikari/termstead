@@ -370,6 +370,44 @@ pub struct FullSnapshot {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RenderDelta {
+    pub session_id: SessionId,
+    pub base_revision: Revision,
+    pub new_revision: Revision,
+    pub size: Option<GridSize>,
+    pub title: Option<String>,
+    pub display_offset: Option<u32>,
+    pub cursor: Option<CursorWire>,
+    pub rows: Vec<RowDelta>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RowDelta {
+    pub row: u16,
+    pub start_column: u16,
+    pub cells: Vec<CellWire>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RequestDeltasRequest {
+    pub session_id: SessionId,
+    pub attachment_id: AttachmentId,
+    /// The revision the client has actually applied; the daemon never infers this from delivery.
+    pub from_revision: Revision,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum DeltaSyncResponse {
+    Deltas {
+        deltas: Vec<RenderDelta>,
+        current_revision: Revision,
+    },
+    SnapshotRequired {
+        current_revision: Revision,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ChildExitedEvent {
     pub session_id: SessionId,
     pub revision: Revision,

@@ -16,12 +16,12 @@ use alacritty_terminal::event_loop::{EventLoop, EventLoopSendError, EventLoopSen
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::{Cell, Flags};
-use alacritty_terminal::term::{Config, Term};
+use alacritty_terminal::term::{Config, LineDamageBounds, Term, TermDamage};
 use alacritty_terminal::tty::{self, Options, Shell};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
 use terminal_core::{
-    CellWire, ColorWire, CreateSessionRequest, CursorWire, FullSnapshot, GridSize, Revision,
-    SessionId, SessionLifecycle, SessionSummary,
+    CellWire, ColorWire, CreateSessionRequest, CursorWire, FullSnapshot, GridSize, RenderDelta,
+    Revision, RowDelta, SessionId, SessionLifecycle, SessionSummary,
 };
 use thiserror::Error;
 
@@ -56,13 +56,13 @@ pub enum EngineError {
     EventLoopSend(#[source] EventLoopSendError),
     #[error("the shell has exited")]
     Exited,
-    #[error("terminal snapshot conversion failed: {0}")]
-    Snapshot(String),
+    #[error("terminal render-state conversion failed: {0}")]
+    RenderState(String),
 }
 
 #[derive(Debug)]
 pub enum EngineEvent {
-    Wakeup,
+    Dirty,
     Title(String),
     ResetTitle,
     PtyWrite(String),
@@ -77,17 +77,16 @@ struct EngineMetadata {
     revision: Revision,
     size: GridSize,
     title: String,
+    committed: Option<CommittedRenderState>,
 }
 
-impl EngineMetadata {
-    fn bump_revision(&mut self) {
-        self.revision = Revision(
-            self.revision
-                .0
-                .checked_add(1)
-                .expect("terminal revision overflow"),
-        );
-    }
+#[derive(Clone, Debug)]
+struct CommittedRenderState {
+    size: GridSize,
+    title: String,
+    display_offset: u32,
+    cursor: CursorWire,
+    rows: Vec<Vec<CellWire>>,
 }
 
 /// Project-owned adapter for Alacritty terminal events.
@@ -117,38 +116,25 @@ impl EngineListener {
             .lock()
             .expect("event-loop sender mutex poisoned") = Some(sender);
     }
-
-    fn bump_revision(&self) {
-        self.metadata
-            .lock()
-            .expect("engine metadata mutex poisoned")
-            .bump_revision();
-    }
 }
 
 impl EventListener for EngineListener {
     fn send_event(&self, event: Event) {
         let translated = match event {
-            Event::Wakeup => {
-                self.bump_revision();
-                EngineEvent::Wakeup
-            }
+            Event::Wakeup => EngineEvent::Dirty,
             Event::Title(title) => {
-                let mut metadata = self
-                    .metadata
+                self.metadata
                     .lock()
-                    .expect("engine metadata mutex poisoned");
-                metadata.title = title.clone();
-                metadata.bump_revision();
+                    .expect("engine metadata mutex poisoned")
+                    .title = title.clone();
                 EngineEvent::Title(title)
             }
             Event::ResetTitle => {
-                let mut metadata = self
-                    .metadata
+                self.metadata
                     .lock()
-                    .expect("engine metadata mutex poisoned");
-                metadata.title.clear();
-                metadata.bump_revision();
+                    .expect("engine metadata mutex poisoned")
+                    .title
+                    .clear();
                 EngineEvent::ResetTitle
             }
             Event::PtyWrite(text) => {
@@ -164,12 +150,10 @@ impl EventListener for EngineListener {
             }
             Event::Bell => EngineEvent::Bell,
             Event::ChildExit(status) => {
-                let mut metadata = self
-                    .metadata
+                self.metadata
                     .lock()
-                    .expect("engine metadata mutex poisoned");
-                metadata.lifecycle = SessionLifecycle::Exited;
-                metadata.bump_revision();
+                    .expect("engine metadata mutex poisoned")
+                    .lifecycle = SessionLifecycle::Exited;
                 EngineEvent::ChildExit(status)
             }
             Event::Exit => {
@@ -179,14 +163,10 @@ impl EventListener for EngineListener {
                     .expect("engine metadata mutex poisoned");
                 if metadata.lifecycle != SessionLifecycle::Exited {
                     metadata.lifecycle = SessionLifecycle::Exited;
-                    metadata.bump_revision();
                 }
                 EngineEvent::Exit
             }
-            Event::CursorBlinkingChange | Event::MouseCursorDirty => {
-                self.bump_revision();
-                EngineEvent::Wakeup
-            }
+            Event::CursorBlinkingChange | Event::MouseCursorDirty => EngineEvent::Dirty,
             Event::ClipboardStore(_, _)
             | Event::ClipboardLoad(_, _)
             | Event::ColorRequest(_, _)
@@ -224,6 +204,7 @@ impl Engine {
             revision: Revision(1),
             size: request.size,
             title: String::new(),
+            committed: None,
         }));
         let (events, event_receiver) = mpsc::channel();
         let listener = EngineListener::new(Arc::clone(&metadata), events);
@@ -269,13 +250,47 @@ impl EngineHandle {
     }
 
     pub fn snapshot(&self) -> Result<FullSnapshot, EngineError> {
-        let terminal = self.terminal.lock();
-        let content = terminal.renderable_content();
-        let metadata = self
+        // Standalone engine callers still get a revision-consistent snapshot. The daemon uses
+        // `collect_render_delta_and_snapshot` directly so it can journal the returned delta.
+        let (_, snapshot) = self.collect_render_delta_and_snapshot()?;
+        Ok(snapshot)
+    }
+
+    /// Collects and commits all Alacritty damage for one coherent render state.
+    ///
+    /// This is the sole owner of `Term::damage()` and `Term::reset_damage()`. Callers receive
+    /// project-owned state only; clients never observe or consume Alacritty's transient damage.
+    pub fn collect_render_delta(&self) -> Result<Option<RenderDelta>, EngineError> {
+        let mut terminal = self.terminal.lock();
+        let damage = collect_damage(&mut terminal);
+        let result = {
+            let mut metadata = self
+                .metadata
+                .lock()
+                .expect("engine metadata mutex poisoned");
+            build_render_delta(&terminal, damage, &mut metadata, self.session_id)
+        };
+        terminal.reset_damage();
+        result
+    }
+
+    /// Collects one render delta and the matching full snapshot while the terminal remains
+    /// locked. This closes the race where PTY parsing could otherwise change cells between
+    /// revision publication and snapshot conversion.
+    pub fn collect_render_delta_and_snapshot(
+        &self,
+    ) -> Result<(Option<RenderDelta>, FullSnapshot), EngineError> {
+        let mut terminal = self.terminal.lock();
+        let damage = collect_damage(&mut terminal);
+        let mut metadata = self
             .metadata
             .lock()
             .expect("engine metadata mutex poisoned");
-        snapshot_from_terminal(&terminal, content, &metadata, self.session_id)
+        let delta = build_render_delta(&terminal, damage, &mut metadata, self.session_id);
+        terminal.reset_damage();
+        let delta = delta?;
+        let snapshot = snapshot_from_terminal(&terminal, &metadata, self.session_id)?;
+        Ok((delta, snapshot))
     }
 
     #[must_use]
@@ -320,7 +335,6 @@ impl EngineHandle {
                 .lock()
                 .expect("engine metadata mutex poisoned");
             metadata.size = size;
-            metadata.bump_revision();
         }
 
         self.event_loop_sender
@@ -423,31 +437,76 @@ fn session_window_id(session_id: SessionId) -> u64 {
     )
 }
 
+#[derive(Clone, Debug)]
+struct VisibleRenderState {
+    rows: Vec<Vec<CellWire>>,
+    cursor: CursorWire,
+    display_offset: u32,
+}
+
+#[derive(Debug)]
+enum CollectedDamage {
+    Full,
+    Partial(Vec<LineDamageBounds>),
+}
+
+/// The engine is the only owner allowed to consume Alacritty damage.
+fn collect_damage<T>(terminal: &mut Term<T>) -> CollectedDamage {
+    match terminal.damage() {
+        TermDamage::Full => CollectedDamage::Full,
+        TermDamage::Partial(lines) => CollectedDamage::Partial(lines.collect()),
+    }
+}
+
 fn snapshot_from_terminal(
     terminal: &Term<EngineListener>,
-    mut content: alacritty_terminal::term::RenderableContent<'_>,
     metadata: &EngineMetadata,
     session_id: SessionId,
 ) -> Result<FullSnapshot, EngineError> {
-    let rows_count = usize::from(metadata.size.rows);
-    let columns_count = usize::from(metadata.size.columns);
+    let visible = visible_state_from_terminal(terminal, metadata.size)?;
+    Ok(FullSnapshot {
+        session_id,
+        revision: metadata.revision,
+        size: metadata.size,
+        title: metadata.title.clone(),
+        display_offset: visible.display_offset,
+        cursor: visible.cursor,
+        rows: visible.rows,
+    })
+}
+
+fn visible_state_from_terminal<T>(
+    terminal: &Term<T>,
+    size: GridSize,
+) -> Result<VisibleRenderState, EngineError>
+where
+    T: EventListener,
+{
+    let mut content = terminal.renderable_content();
+    let rows_count = usize::from(size.rows);
+    let columns_count = usize::from(size.columns);
     let mut rows = Vec::with_capacity(rows_count);
 
     for row_index in 0..rows_count {
         let mut row = Vec::with_capacity(columns_count);
         for column_index in 0..columns_count {
             let indexed = content.display_iter.next().ok_or_else(|| {
-                EngineError::Snapshot("Alacritty returned a short visible grid".to_owned())
+                EngineError::RenderState("Alacritty returned a short visible grid".to_owned())
             })?;
             let expected_line = row_index as i32 - content.display_offset as i32;
             if indexed.point.line.0 != expected_line || indexed.point.column.0 != column_index {
-                return Err(EngineError::Snapshot(
+                return Err(EngineError::RenderState(
                     "Alacritty visible grid order changed".to_owned(),
                 ));
             }
             row.push(cell_to_wire(indexed.cell));
         }
         rows.push(row);
+    }
+    if content.display_iter.next().is_some() {
+        return Err(EngineError::RenderState(
+            "Alacritty returned an oversized visible grid".to_owned(),
+        ));
     }
 
     let cursor = content.cursor;
@@ -463,15 +522,172 @@ fn snapshot_from_terminal(
         blinking: terminal.cursor_style().blinking,
     };
 
-    Ok(FullSnapshot {
+    let display_offset = u32::try_from(content.display_offset)
+        .map_err(|_| EngineError::RenderState("display offset exceeds u32".to_owned()))?;
+
+    Ok(VisibleRenderState {
+        rows,
+        cursor: cursor_wire,
+        display_offset,
+    })
+}
+
+fn build_render_delta<T>(
+    terminal: &Term<T>,
+    damage: CollectedDamage,
+    metadata: &mut EngineMetadata,
+    session_id: SessionId,
+) -> Result<Option<RenderDelta>, EngineError>
+where
+    T: EventListener,
+{
+    let visible = visible_state_from_terminal(terminal, metadata.size)?;
+    let Some(previous) = metadata.committed.as_ref() else {
+        // Revision 1 is the initial authoritative state. Establish its render baseline without
+        // manufacturing a 1 -> 2 delta before any client has received a snapshot.
+        metadata.committed = Some(CommittedRenderState {
+            size: metadata.size,
+            title: metadata.title.clone(),
+            display_offset: visible.display_offset,
+            cursor: visible.cursor,
+            rows: visible.rows,
+        });
+        return Ok(None);
+    };
+
+    let size_changed = previous.size != metadata.size;
+    let title_changed = previous.title != metadata.title;
+    let cursor_changed = previous.cursor != visible.cursor;
+    let display_offset_changed = previous.display_offset != visible.display_offset;
+
+    let rows = if size_changed {
+        full_row_deltas(&visible.rows)
+    } else if matches!(damage, CollectedDamage::Full) {
+        let changed = previous.rows != visible.rows;
+        if changed {
+            full_row_deltas(&visible.rows)
+        } else {
+            Vec::new()
+        }
+    } else {
+        partial_row_deltas(previous, &visible, &damage)
+            .unwrap_or_else(|| full_row_deltas(&visible.rows))
+    };
+
+    let has_render_change = !rows.is_empty()
+        || size_changed
+        || title_changed
+        || cursor_changed
+        || display_offset_changed;
+    if !has_render_change {
+        return Ok(None);
+    }
+
+    let base_revision = metadata.revision;
+    let new_revision = Revision(
+        base_revision
+            .0
+            .checked_add(1)
+            .expect("terminal revision overflow"),
+    );
+    let delta = RenderDelta {
         session_id,
-        revision: metadata.revision,
+        base_revision,
+        new_revision,
+        size: size_changed.then_some(metadata.size),
+        title: title_changed.then_some(metadata.title.clone()),
+        display_offset: display_offset_changed.then_some(visible.display_offset),
+        cursor: cursor_changed.then_some(visible.cursor.clone()),
+        rows,
+    };
+
+    metadata.revision = new_revision;
+    metadata.committed = Some(CommittedRenderState {
         size: metadata.size,
         title: metadata.title.clone(),
-        display_offset: content.display_offset as u32,
-        cursor: cursor_wire,
-        rows,
-    })
+        display_offset: visible.display_offset,
+        cursor: visible.cursor,
+        rows: visible.rows,
+    });
+
+    Ok(Some(delta))
+}
+
+fn full_row_deltas(rows: &[Vec<CellWire>]) -> Vec<RowDelta> {
+    rows.iter()
+        .enumerate()
+        .map(|(row, cells)| RowDelta {
+            row: row as u16,
+            start_column: 0,
+            cells: cells.clone(),
+        })
+        .collect()
+}
+
+fn partial_row_deltas(
+    previous: &CommittedRenderState,
+    visible: &VisibleRenderState,
+    damage: &CollectedDamage,
+) -> Option<Vec<RowDelta>> {
+    let CollectedDamage::Partial(lines) = damage else {
+        return None;
+    };
+    if previous.rows.len() != visible.rows.len()
+        || previous
+            .rows
+            .iter()
+            .zip(&visible.rows)
+            .any(|(old, new)| old.len() != new.len())
+    {
+        return None;
+    }
+
+    let mut ranges: Vec<Option<(usize, usize)>> = vec![None; visible.rows.len()];
+    for line in lines {
+        let row = visible.rows.get(line.line)?;
+        if row.is_empty() || line.left > line.right || line.left >= row.len() {
+            continue;
+        }
+        let mut start = line.left;
+        let mut end = line.right.min(row.len() - 1);
+        while start > 0 && row[start].width == 0 {
+            start -= 1;
+        }
+        while end + 1 < row.len() && row[end].width == 2 {
+            end += 1;
+        }
+        ranges[line.line] = Some(match ranges[line.line] {
+            Some((old_start, old_end)) => (old_start.min(start), old_end.max(end)),
+            None => (start, end),
+        });
+    }
+
+    for (row_index, (old_row, new_row)) in previous.rows.iter().zip(&visible.rows).enumerate() {
+        for column in 0..new_row.len() {
+            if old_row[column] != new_row[column]
+                && !ranges[row_index].is_some_and(|(start, end)| (start..=end).contains(&column))
+            {
+                return None;
+            }
+        }
+    }
+
+    Some(
+        ranges
+            .into_iter()
+            .enumerate()
+            .filter_map(|(row, range)| {
+                let (start, end) = range?;
+                (previous.rows[row][start..=end] != visible.rows[row][start..=end]).then_some(
+                    RowDelta {
+                        row: row as u16,
+                        start_column: start as u16,
+                        cells: visible.rows[row][start..=end].to_vec(),
+                    },
+                )
+            })
+            .collect(),
+    )
 }
 
 fn cell_to_wire(cell: &Cell) -> CellWire {
@@ -563,7 +779,41 @@ fn cursor_shape_code(shape: CursorShape) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alacritty_terminal::event::VoidListener;
     use terminal_core::ColorWire;
+
+    fn test_metadata(columns: u16, rows: u16) -> EngineMetadata {
+        EngineMetadata {
+            lifecycle: SessionLifecycle::Running,
+            revision: Revision(1),
+            size: GridSize::new(columns, rows),
+            title: String::new(),
+            committed: None,
+        }
+    }
+
+    fn test_term(columns: u16, rows: u16) -> Term<VoidListener> {
+        Term::new(
+            Config::default(),
+            &EngineTermSize {
+                columns: usize::from(columns),
+                rows: usize::from(rows),
+            },
+            VoidListener,
+        )
+    }
+
+    fn commit_initial<T>(term: &mut Term<T>, metadata: &mut EngineMetadata)
+    where
+        T: EventListener,
+    {
+        let damage = collect_damage(term);
+        let delta = build_render_delta(term, damage, metadata, SessionId([1; 16]))
+            .expect("initial render state");
+        assert!(delta.is_none());
+        assert_eq!(metadata.revision, Revision(1));
+        term.reset_damage();
+    }
 
     #[test]
     fn default_shell_is_sh() {
@@ -593,5 +843,140 @@ mod tests {
             color_to_wire(Color::Named(NamedColor::Red)),
             ColorWire::Indexed(1)
         );
+    }
+
+    #[test]
+    fn full_damage_converts_to_the_entire_visible_viewport() {
+        let mut term = test_term(10, 4);
+        let mut metadata = test_metadata(10, 4);
+        commit_initial(&mut term, &mut metadata);
+        term.resize(EngineTermSize {
+            columns: 11,
+            rows: 4,
+        });
+        metadata.size = GridSize::new(11, 4);
+        let damage = collect_damage(&mut term);
+        let delta = build_render_delta(&term, damage, &mut metadata, SessionId([1; 16]))
+            .expect("render delta")
+            .expect("full damage");
+
+        assert_eq!(delta.rows.len(), 4);
+        assert!(delta.rows.iter().all(|row| row.start_column == 0));
+        assert!(delta.rows.iter().all(|row| row.cells.len() == 11));
+        term.reset_damage();
+    }
+
+    #[test]
+    fn partial_damage_converts_to_a_localized_row_delta() {
+        let mut term = test_term(10, 4);
+        let mut metadata = test_metadata(10, 4);
+        commit_initial(&mut term, &mut metadata);
+
+        let mut processor = alacritty_terminal::vte::ansi::Processor::<
+            alacritty_terminal::vte::ansi::StdSyncHandler,
+        >::new();
+        processor.advance(&mut term, b"x");
+        let damage = collect_damage(&mut term);
+        let delta = build_render_delta(&term, damage, &mut metadata, SessionId([1; 16]))
+            .expect("render delta")
+            .expect("partial damage");
+
+        assert_eq!(delta.rows.len(), 1);
+        assert!(delta.rows[0].cells.len() < 10);
+        term.reset_damage();
+    }
+
+    #[test]
+    fn unsafe_partial_damage_falls_back_to_the_full_viewport() {
+        let mut term = test_term(10, 4);
+        let mut metadata = test_metadata(10, 4);
+        commit_initial(&mut term, &mut metadata);
+
+        let mut processor = alacritty_terminal::vte::ansi::Processor::<
+            alacritty_terminal::vte::ansi::StdSyncHandler,
+        >::new();
+        processor.advance(&mut term, b"\x1b[2;1Hrow-two");
+        let damage = CollectedDamage::Partial(vec![LineDamageBounds::new(0, 0, 0)]);
+        let delta = build_render_delta(&term, damage, &mut metadata, SessionId([1; 16]))
+            .expect("render delta")
+            .expect("full fallback");
+
+        assert_eq!(delta.rows.len(), 4);
+        assert!(delta.rows.iter().all(|row| row.cells.len() == 10));
+        term.reset_damage();
+    }
+
+    #[test]
+    fn no_op_damage_does_not_advance_revision() {
+        let mut term = test_term(10, 4);
+        let mut metadata = test_metadata(10, 4);
+        commit_initial(&mut term, &mut metadata);
+
+        let damage = collect_damage(&mut term);
+        let delta = build_render_delta(&term, damage, &mut metadata, SessionId([1; 16]))
+            .expect("render delta");
+
+        assert!(delta.is_none());
+        assert_eq!(metadata.revision, Revision(1));
+        term.reset_damage();
+    }
+
+    #[test]
+    fn cursor_only_change_advances_revision_without_row_cells() {
+        let mut term = test_term(10, 4);
+        let mut metadata = test_metadata(10, 4);
+        commit_initial(&mut term, &mut metadata);
+
+        let mut processor = alacritty_terminal::vte::ansi::Processor::<
+            alacritty_terminal::vte::ansi::StdSyncHandler,
+        >::new();
+        processor.advance(&mut term, b"\x1b[2C");
+        let damage = collect_damage(&mut term);
+        let delta = build_render_delta(&term, damage, &mut metadata, SessionId([1; 16]))
+            .expect("render delta")
+            .expect("cursor delta");
+
+        assert!(delta.rows.is_empty());
+        assert!(delta.cursor.is_some());
+        term.reset_damage();
+    }
+
+    #[test]
+    fn title_only_change_advances_revision_without_row_cells() {
+        let mut term = test_term(10, 4);
+        let mut metadata = test_metadata(10, 4);
+        commit_initial(&mut term, &mut metadata);
+        metadata.title = "new title".to_owned();
+
+        let damage = collect_damage(&mut term);
+        let delta = build_render_delta(&term, damage, &mut metadata, SessionId([1; 16]))
+            .expect("render delta")
+            .expect("title delta");
+
+        assert!(delta.rows.is_empty());
+        assert_eq!(delta.title.as_deref(), Some("new title"));
+        term.reset_damage();
+    }
+
+    #[test]
+    fn resize_produces_a_full_viewport_delta_with_size() {
+        let mut term = test_term(10, 4);
+        let mut metadata = test_metadata(10, 4);
+        commit_initial(&mut term, &mut metadata);
+
+        term.resize(EngineTermSize {
+            columns: 12,
+            rows: 5,
+        });
+        metadata.size = GridSize::new(12, 5);
+        let damage = collect_damage(&mut term);
+        let delta = build_render_delta(&term, damage, &mut metadata, SessionId([1; 16]))
+            .expect("render delta")
+            .expect("resize delta");
+
+        assert_eq!(delta.size, Some(GridSize::new(12, 5)));
+        assert_eq!(delta.rows.len(), 5);
+        assert!(delta.rows.iter().all(|row| row.cells.len() == 12));
+        term.reset_damage();
     }
 }

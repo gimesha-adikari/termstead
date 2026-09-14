@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io;
 use std::os::unix::fs::FileTypeExt;
@@ -17,18 +17,22 @@ use serde::de::DeserializeOwned;
 use terminal_core::{
     AcquireControlRequest, AcquireControlResponse, AttachSessionRequest, AttachSessionResponse,
     BellEvent, ChildExitedEvent, ClientHello, CreateSessionRequest, CreateSessionResponse,
-    DaemonHello, DetachSessionRequest, DetachSessionResponse, ErrorCode, ErrorResponse,
-    FullSnapshot, ListSessionsRequest, ListSessionsResponse, ReleaseControlRequest,
-    ReleaseControlResponse, ResizeRequest, ResizeResponse, SessionId, SessionSummary,
-    SnapshotRequest, SnapshotResponse, TextInputRequest, TextInputResponse, TitleChangedEvent,
+    DaemonHello, DeltaSyncResponse, DetachSessionRequest, DetachSessionResponse, ErrorCode,
+    ErrorResponse, FullSnapshot, ListSessionsRequest, ListSessionsResponse, ReleaseControlRequest,
+    ReleaseControlResponse, RenderDelta, RequestDeltasRequest, ResizeRequest, ResizeResponse,
+    SessionId, SessionSummary, SnapshotRequest, SnapshotResponse, TextInputRequest,
+    TextInputResponse, TitleChangedEvent,
 };
 use terminal_engine::{Engine, EngineError, EngineEvent, EngineHandle};
 use terminal_ipc::{
-    FrameError, MessageKind, PROTOCOL_MINOR, decode_body, encode_body, read_frame, write_message,
+    CAP_RENDER_DELTA_V1, FrameError, MessageKind, PROTOCOL_MINOR, decode_body, encode_body,
+    read_frame, write_message,
 };
 use thiserror::Error;
 
 const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
+const MAX_DELTA_JOURNAL_ENTRIES: usize = 256;
+const MAX_DELTA_JOURNAL_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum DaemonError {
@@ -149,6 +153,8 @@ pub struct Session {
     engine: EngineHandle,
     access: Arc<Mutex<AccessState>>,
     subscribers: Arc<Mutex<HashMap<u64, Sender<DaemonEvent>>>>,
+    render_sync: Arc<Mutex<()>>,
+    journal: Arc<Mutex<DeltaJournal>>,
 }
 
 struct AccessState {
@@ -158,8 +164,105 @@ struct AccessState {
 
 struct Attachment {
     connection_id: u64,
+    /// Revision explicitly reported by this client as already applied. This is not an inferred
+    /// delivery acknowledgment; delta requests remain authoritative for synchronization.
+    last_client_reported_revision: Option<terminal_core::Revision>,
 }
 
+struct JournalEntry {
+    delta: RenderDelta,
+    encoded_bytes: usize,
+}
+
+#[derive(Default)]
+struct DeltaJournal {
+    entries: VecDeque<JournalEntry>,
+    encoded_bytes: usize,
+}
+
+impl DeltaJournal {
+    /// The byte limit is the postcard-encoded body size cached once at insertion time.
+    fn push(&mut self, delta: RenderDelta) -> Result<(), FrameError> {
+        self.push_with_limits(delta, MAX_DELTA_JOURNAL_ENTRIES, MAX_DELTA_JOURNAL_BYTES)
+    }
+
+    #[cfg(test)]
+    fn push_with_test_limits(
+        &mut self,
+        delta: RenderDelta,
+        max_entries: usize,
+        max_bytes: usize,
+    ) -> Result<(), FrameError> {
+        self.push_with_limits(delta, max_entries, max_bytes)
+    }
+
+    fn push_with_limits(
+        &mut self,
+        delta: RenderDelta,
+        max_entries: usize,
+        max_bytes: usize,
+    ) -> Result<(), FrameError> {
+        let encoded_bytes = encode_body(&delta)?.len();
+        if encoded_bytes > max_bytes {
+            self.clear();
+            return Ok(());
+        }
+
+        self.encoded_bytes = self.encoded_bytes.saturating_add(encoded_bytes);
+        self.entries.push_back(JournalEntry {
+            delta,
+            encoded_bytes,
+        });
+        while self.entries.len() > max_entries || self.encoded_bytes > max_bytes {
+            if let Some(entry) = self.entries.pop_front() {
+                self.encoded_bytes = self.encoded_bytes.saturating_sub(entry.encoded_bytes);
+            }
+        }
+        Ok(())
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.encoded_bytes = 0;
+    }
+
+    fn sync_from(
+        &self,
+        from_revision: terminal_core::Revision,
+        current_revision: terminal_core::Revision,
+    ) -> DeltaSyncResponse {
+        if from_revision == current_revision {
+            return DeltaSyncResponse::Deltas {
+                deltas: Vec::new(),
+                current_revision,
+            };
+        }
+
+        let mut expected = from_revision;
+        let mut deltas = Vec::new();
+        for entry in &self.entries {
+            if entry.delta.new_revision <= from_revision {
+                continue;
+            }
+            if entry.delta.base_revision != expected {
+                return DeltaSyncResponse::SnapshotRequired { current_revision };
+            }
+            expected = entry.delta.new_revision;
+            deltas.push(entry.delta.clone());
+            if expected == current_revision {
+                return DeltaSyncResponse::Deltas {
+                    deltas,
+                    current_revision,
+                };
+            }
+        }
+
+        DeltaSyncResponse::SnapshotRequired { current_revision }
+    }
+}
+
+/// Compatibility notifications retained from Phase 0A. RenderDelta delivery deliberately uses
+/// the request/recovery journal in Phase 1A, so a slow event socket cannot block PTY processing.
 #[derive(Debug)]
 enum DaemonEvent {
     ChildExited(ChildExitedEvent),
@@ -177,6 +280,8 @@ impl Session {
                 controller: None,
             })),
             subscribers: Arc::new(Mutex::new(HashMap::new())),
+            render_sync: Arc::new(Mutex::new(())),
+            journal: Arc::new(Mutex::new(DeltaJournal::default())),
         }
     }
 
@@ -190,11 +295,18 @@ impl Session {
         attachment_id: terminal_core::AttachmentId,
         events: Sender<DaemonEvent>,
     ) -> Result<AttachSessionResponse, RequestError> {
+        self.publish_render_delta()?;
         self.access
             .lock()
             .expect("session access mutex poisoned")
             .attachments
-            .insert(attachment_id, Attachment { connection_id });
+            .insert(
+                attachment_id,
+                Attachment {
+                    connection_id,
+                    last_client_reported_revision: None,
+                },
+            );
         self.subscribers
             .lock()
             .expect("session subscribers mutex poisoned")
@@ -232,12 +344,16 @@ impl Session {
             .attachments
             .values()
             .any(|item| item.connection_id == connection_id);
+        let no_attachments = access.attachments.is_empty();
         drop(access);
         if !connection_has_attachments {
             self.subscribers
                 .lock()
                 .expect("session subscribers mutex poisoned")
                 .remove(&connection_id);
+        }
+        if no_attachments {
+            self.clear_journal_if_detached();
         }
         Ok(())
     }
@@ -257,11 +373,15 @@ impl Session {
                 access.controller = None;
             }
         }
+        let no_attachments = access.attachments.is_empty();
         drop(access);
         self.subscribers
             .lock()
             .expect("session subscribers mutex poisoned")
             .remove(&connection_id);
+        if no_attachments {
+            self.clear_journal_if_detached();
+        }
     }
 
     fn acquire_control(
@@ -320,9 +440,19 @@ impl Session {
         attachment_id: terminal_core::AttachmentId,
         size: terminal_core::GridSize,
     ) -> Result<(), RequestError> {
-        let access = self.access.lock().expect("session access mutex poisoned");
-        ensure_controller(&access, connection_id, attachment_id)?;
-        self.engine.resize(size).map_err(RequestError::from_engine)
+        {
+            let access = self.access.lock().expect("session access mutex poisoned");
+            ensure_controller(&access, connection_id, attachment_id)?;
+        }
+        let _render_guard = self
+            .render_sync
+            .lock()
+            .expect("session render mutex poisoned");
+        self.engine
+            .resize(size)
+            .map_err(RequestError::from_engine)?;
+        self.publish_render_delta_locked()?;
+        Ok(())
     }
 
     fn snapshot(
@@ -330,12 +460,135 @@ impl Session {
         connection_id: u64,
         attachment_id: terminal_core::AttachmentId,
     ) -> Result<FullSnapshot, RequestError> {
-        let access = self.access.lock().expect("session access mutex poisoned");
-        ensure_attachment(&access, connection_id, attachment_id)?;
-        self.engine.snapshot().map_err(RequestError::from_engine)
+        {
+            let access = self.access.lock().expect("session access mutex poisoned");
+            ensure_attachment(&access, connection_id, attachment_id)?;
+        }
+        let _render_guard = self
+            .render_sync
+            .lock()
+            .expect("session render mutex poisoned");
+        let (delta, snapshot) = self
+            .engine
+            .collect_render_delta_and_snapshot()
+            .map_err(RequestError::from_engine)?;
+        self.record_render_delta(delta.as_ref())?;
+        Ok(snapshot)
+    }
+
+    fn request_deltas(
+        &self,
+        connection_id: u64,
+        attachment_id: terminal_core::AttachmentId,
+        from_revision: terminal_core::Revision,
+    ) -> Result<DeltaSyncResponse, RequestError> {
+        {
+            let access = self.access.lock().expect("session access mutex poisoned");
+            ensure_attachment(&access, connection_id, attachment_id)?;
+        }
+        let _render_guard = self
+            .render_sync
+            .lock()
+            .expect("session render mutex poisoned");
+        self.publish_render_delta_locked()?;
+        let current_revision = self.engine.summary().revision;
+        if from_revision > current_revision {
+            return Err(RequestError::new(
+                ErrorCode::BadRequest,
+                "requested revision is newer than the current session revision",
+            ));
+        }
+        let response = self
+            .journal
+            .lock()
+            .expect("session journal mutex poisoned")
+            .sync_from(from_revision, current_revision);
+        if let Some(attachment) = self
+            .access
+            .lock()
+            .expect("session access mutex poisoned")
+            .attachments
+            .get_mut(&attachment_id)
+            .filter(|attachment| attachment.connection_id == connection_id)
+        {
+            attachment.last_client_reported_revision = Some(from_revision);
+        }
+        Ok(response)
+    }
+
+    fn publish_render_delta(&self) -> Result<Option<RenderDelta>, RequestError> {
+        let _render_guard = self
+            .render_sync
+            .lock()
+            .expect("session render mutex poisoned");
+        self.publish_render_delta_locked()
+    }
+
+    fn publish_render_delta_locked(&self) -> Result<Option<RenderDelta>, RequestError> {
+        let delta = self
+            .engine
+            .collect_render_delta()
+            .map_err(RequestError::from_engine)?;
+        self.record_render_delta(delta.as_ref())?;
+        Ok(delta)
+    }
+
+    fn record_render_delta(&self, delta: Option<&RenderDelta>) -> Result<(), RequestError> {
+        let Some(delta) = delta else {
+            return Ok(());
+        };
+        let no_attachments = self
+            .access
+            .lock()
+            .expect("session access mutex poisoned")
+            .attachments
+            .is_empty();
+        let mut journal = self.journal.lock().expect("session journal mutex poisoned");
+        if no_attachments {
+            // The authoritative engine state continues to advance, but nobody can use old
+            // deltas while detached. A later attachment recovers with a full snapshot.
+            journal.clear();
+        } else {
+            journal
+                .push(delta.clone())
+                .map_err(|error| RequestError::internal(error.to_string()))?;
+        }
+        Ok(())
+    }
+
+    fn clear_journal_if_detached(&self) {
+        let _render_guard = self
+            .render_sync
+            .lock()
+            .expect("session render mutex poisoned");
+        let no_attachments = self
+            .access
+            .lock()
+            .expect("session access mutex poisoned")
+            .attachments
+            .is_empty();
+        if no_attachments {
+            self.journal
+                .lock()
+                .expect("session journal mutex poisoned")
+                .clear();
+        }
     }
 
     fn handle_engine_event(&self, event: EngineEvent) {
+        let should_publish = matches!(
+            &event,
+            EngineEvent::Dirty
+                | EngineEvent::Title(_)
+                | EngineEvent::ResetTitle
+                | EngineEvent::ChildExit(_)
+                | EngineEvent::Exit
+        );
+        if should_publish {
+            if let Err(error) = self.publish_render_delta() {
+                eprintln!("termstead: failed to commit render delta: {error:?}");
+            }
+        }
         let revision = self.engine.summary().revision;
         let event = match event {
             EngineEvent::ChildExit(status) => Some(DaemonEvent::ChildExited(child_exit_event(
@@ -355,7 +608,7 @@ impl Session {
                 session_id: self.id,
                 revision,
             })),
-            EngineEvent::Wakeup | EngineEvent::PtyWrite(_) | EngineEvent::Exit => None,
+            EngineEvent::Dirty | EngineEvent::PtyWrite(_) | EngineEvent::Exit => None,
         };
         let Some(event) = event else { return };
         let subscribers: Vec<_> = self
@@ -449,7 +702,7 @@ impl RequestError {
             | EngineError::Pty(_)
             | EngineError::EventLoop(_)
             | EngineError::EventLoopSend(_)
-            | EngineError::Snapshot(_) => ErrorCode::Internal,
+            | EngineError::RenderState(_) => ErrorCode::Internal,
         };
         Self::new(code, error.to_string())
     }
@@ -596,7 +849,7 @@ fn handle_connection(stream: UnixStream, manager: SessionManager, connection_id:
         protocol_minor: PROTOCOL_MINOR,
         daemon_version: DAEMON_VERSION.to_owned(),
         minimum_client_minor: PROTOCOL_MINOR,
-        capabilities: 0,
+        capabilities: CAP_RENDER_DELTA_V1,
     };
     if send_message(
         &writer,
@@ -732,6 +985,16 @@ fn dispatch_request(
                 &SnapshotResponse { snapshot },
             )
         }
+        MessageKind::RequestDeltasRequest => {
+            let request: RequestDeltasRequest = decode_request(body)?;
+            let session = manager.get(request.session_id)?;
+            let response = session.request_deltas(
+                connection_id,
+                request.attachment_id,
+                request.from_revision,
+            )?;
+            prepared_response(MessageKind::RequestDeltasResponse, &response)
+        }
         MessageKind::ClientHello
         | MessageKind::DaemonHello
         | MessageKind::Error
@@ -744,9 +1007,11 @@ fn dispatch_request(
         | MessageKind::TextInputResponse
         | MessageKind::ResizeResponse
         | MessageKind::SnapshotResponse
+        | MessageKind::RequestDeltasResponse
         | MessageKind::ChildExitedEvent
         | MessageKind::TitleChangedEvent
-        | MessageKind::BellEvent => Err(RequestError::new(
+        | MessageKind::BellEvent
+        | MessageKind::RenderDeltaEvent => Err(RequestError::new(
             ErrorCode::BadRequest,
             "message kind is not a client request",
         )),
@@ -828,12 +1093,24 @@ fn event_writer_loop(writer: Arc<Mutex<UnixStream>>, receiver: Receiver<DaemonEv
 #[cfg(test)]
 mod tests {
     use super::*;
-    use terminal_core::{AttachmentId, GridSize};
+    use terminal_core::{AttachmentId, CursorWire, GridSize, RenderDelta, Revision, SessionId};
 
     fn state_with_two_attachments() -> AccessState {
         let mut attachments = HashMap::new();
-        attachments.insert(AttachmentId(1), Attachment { connection_id: 10 });
-        attachments.insert(AttachmentId(2), Attachment { connection_id: 20 });
+        attachments.insert(
+            AttachmentId(1),
+            Attachment {
+                connection_id: 10,
+                last_client_reported_revision: None,
+            },
+        );
+        attachments.insert(
+            AttachmentId(2),
+            Attachment {
+                connection_id: 20,
+                last_client_reported_revision: None,
+            },
+        );
         AccessState {
             attachments,
             controller: None,
@@ -873,5 +1150,112 @@ mod tests {
             Some("termstead")
         );
         let _ = GridSize::default();
+    }
+
+    fn test_delta(base: u64, new: u64) -> RenderDelta {
+        RenderDelta {
+            session_id: SessionId([1; 16]),
+            base_revision: Revision(base),
+            new_revision: Revision(new),
+            size: None,
+            title: None,
+            display_offset: None,
+            cursor: None,
+            rows: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn delta_journal_returns_only_a_continuous_chain() {
+        let mut journal = DeltaJournal::default();
+        journal.push(test_delta(41, 42)).unwrap();
+        journal.push(test_delta(42, 43)).unwrap();
+        journal.push(test_delta(43, 44)).unwrap();
+
+        let response = journal.sync_from(Revision(41), Revision(44));
+        let DeltaSyncResponse::Deltas {
+            deltas,
+            current_revision,
+        } = response
+        else {
+            panic!("expected a continuous delta chain");
+        };
+        assert_eq!(current_revision, Revision(44));
+        assert_eq!(deltas.len(), 3);
+        assert_eq!(deltas[0].base_revision, Revision(41));
+        assert_eq!(deltas[2].new_revision, Revision(44));
+    }
+
+    #[test]
+    fn delta_journal_requires_snapshot_after_entry_eviction() {
+        let mut journal = DeltaJournal::default();
+        for revision in 1..=(MAX_DELTA_JOURNAL_ENTRIES as u64 + 1) {
+            journal.push(test_delta(revision, revision + 1)).unwrap();
+        }
+
+        assert!(matches!(
+            journal.sync_from(Revision(1), Revision(258)),
+            DeltaSyncResponse::SnapshotRequired {
+                current_revision: Revision(258)
+            }
+        ));
+    }
+
+    #[test]
+    fn delta_journal_enforces_encoded_byte_limit() {
+        let mut journal = DeltaJournal::default();
+        let mut delta = test_delta(1, 2);
+        delta.cursor = Some(CursorWire {
+            row: 0,
+            column: 0,
+            shape: 0,
+            visible: true,
+            blinking: false,
+        });
+        delta.title = Some("x".repeat(MAX_DELTA_JOURNAL_BYTES + 1));
+        journal.push(delta).unwrap();
+
+        assert!(journal.entries.is_empty());
+        assert_eq!(journal.encoded_bytes, 0);
+    }
+
+    #[test]
+    fn delta_journal_evicts_oldest_entries_when_byte_limit_is_reached() {
+        let mut journal = DeltaJournal::default();
+        let entry_bytes = encode_body(&test_delta(1, 2)).unwrap().len();
+        let max_bytes = entry_bytes * 2 + 1;
+        journal
+            .push_with_test_limits(test_delta(1, 2), usize::MAX, max_bytes)
+            .unwrap();
+        journal
+            .push_with_test_limits(test_delta(2, 3), usize::MAX, max_bytes)
+            .unwrap();
+        journal
+            .push_with_test_limits(test_delta(3, 4), usize::MAX, max_bytes)
+            .unwrap();
+
+        assert_eq!(journal.entries.len(), 2);
+        assert_eq!(
+            journal.entries.front().unwrap().delta.base_revision,
+            Revision(2)
+        );
+        assert!(matches!(
+            journal.sync_from(Revision(1), Revision(4)),
+            DeltaSyncResponse::SnapshotRequired {
+                current_revision: Revision(4)
+            }
+        ));
+    }
+
+    #[test]
+    fn delta_journal_returns_zero_deltas_when_already_current() {
+        let journal = DeltaJournal::default();
+        assert!(matches!(
+            journal.sync_from(Revision(44), Revision(44)),
+            DeltaSyncResponse::Deltas {
+                deltas,
+                current_revision: Revision(44)
+            } if deltas.is_empty()
+        ));
     }
 }
