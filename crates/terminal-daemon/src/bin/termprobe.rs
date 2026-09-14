@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 
 use clap::Parser;
 
+const MAX_PROBE_BYTES: usize = 64 * 1024;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "termprobe",
@@ -23,6 +25,12 @@ struct Args {
 
 fn main() -> io::Result<()> {
     let args = Args::parse();
+    if args.bytes > MAX_PROBE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("probe byte count exceeds {MAX_PROBE_BYTES}"),
+        ));
+    }
     let saved = stty(&["-g"])?;
     stty(&["raw", "-echo", "min", "0", "time", "1"])?;
 

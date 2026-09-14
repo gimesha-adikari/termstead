@@ -27,6 +27,7 @@ const KNOWN_KEY_MODIFIERS: u16 = KeyModifiers::SHIFT.bits
     | KeyModifiers::NUM_LOCK.bits;
 const KNOWN_MOUSE_BUTTONS: u16 =
     MouseButtons::LEFT.bits | MouseButtons::MIDDLE.bits | MouseButtons::RIGHT.bits;
+const LOCK_MODIFIER_BITS: u16 = KeyModifiers::CAPS_LOCK.bits | KeyModifiers::NUM_LOCK.bits;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MouseTrackingMode {
@@ -493,7 +494,13 @@ fn encode_kitty_key(input: &KeyInput, modes: InputModeState) -> Result<Vec<u8>, 
 
     let kitty_all = modes.kitty_keyboard.report_all_keys_as_escape;
     let modifiers = effective_modifiers(input);
-    let associated_text = if modes.kitty_keyboard.report_associated_text
+    let reported_modifiers = if kitty_all {
+        modifiers
+    } else {
+        KeyModifiers::from_bits(modifiers.bits & !LOCK_MODIFIER_BITS)
+    };
+    let associated_text = if kitty_all
+        && modes.kitty_keyboard.report_associated_text
         && input.event_type != KeyEventType::Release
     {
         input
@@ -514,7 +521,7 @@ fn encode_kitty_key(input: &KeyInput, modes: InputModeState) -> Result<Vec<u8>, 
             return Ok(build_kitty_sequence(
                 code.to_string(),
                 'u',
-                modifiers,
+                reported_modifiers,
                 event_type,
                 associated_text,
             ));
@@ -531,11 +538,13 @@ fn encode_kitty_key(input: &KeyInput, modes: InputModeState) -> Result<Vec<u8>, 
     }
 
     if let KeyIdentity::Named(named) = input.key {
-        if let Some((payload, terminator)) = kitty_named_sequence(input, named, kitty_all) {
+        if let Some((payload, terminator)) =
+            kitty_named_sequence(input, named, kitty_all, reported_modifiers, associated_text)
+        {
             return Ok(build_kitty_sequence(
                 payload,
                 terminator,
-                modifiers,
+                reported_modifiers,
                 event_type,
                 associated_text,
             ));
@@ -544,12 +553,12 @@ fn encode_kitty_key(input: &KeyInput, modes: InputModeState) -> Result<Vec<u8>, 
 
     match input.key {
         KeyIdentity::Unicode(code) => {
-            let only_shift = input.modifiers.bits == KeyModifiers::SHIFT.bits;
+            let only_shift = reported_modifiers.bits == KeyModifiers::SHIFT.bits;
             let should_build_sequence = kitty_all
                 || input.location == KeyLocation::Numpad
                 || (input.event_type != KeyEventType::Press
                     && modes.kitty_keyboard.report_event_types)
-                || (input.modifiers.bits != 0 && !only_shift);
+                || (reported_modifiers.bits != 0 && !only_shift);
             if !should_build_sequence {
                 return Ok(encode_legacy_key(input, modes));
             }
@@ -558,14 +567,20 @@ fn encode_kitty_key(input: &KeyInput, modes: InputModeState) -> Result<Vec<u8>, 
             Ok(build_kitty_sequence(
                 payload,
                 'u',
-                modifiers,
+                reported_modifiers,
                 event_type,
                 associated_text,
             ))
         }
-        KeyIdentity::Unidentified if kitty_all && associated_text.is_some() => Ok(
-            build_kitty_sequence("0".to_owned(), 'u', modifiers, event_type, associated_text),
-        ),
+        KeyIdentity::Unidentified if kitty_all && associated_text.is_some() => {
+            Ok(build_kitty_sequence(
+                "0".to_owned(),
+                'u',
+                reported_modifiers,
+                event_type,
+                associated_text,
+            ))
+        }
         _ => Ok(encode_legacy_key(input, modes)),
     }
 }
@@ -574,6 +589,8 @@ fn kitty_named_sequence(
     input: &KeyInput,
     named: NamedKey,
     kitty_all: bool,
+    modifiers: KeyModifiers,
+    associated_text: Option<&str>,
 ) -> Option<(String, char)> {
     if input.location == KeyLocation::Numpad || is_numpad_key(named) {
         if let Some(code) = kitty_numpad_code(input) {
@@ -638,12 +655,9 @@ fn kitty_named_sequence(
     };
     let control_needs_kitty = kitty_all
         || named == NamedKey::Escape
-        || input.modifiers.bits != 0
+        || modifiers.bits != 0
         || input.event_type != KeyEventType::Press
-        || input
-            .associated_text
-            .as_deref()
-            .is_some_and(|text| !text.is_empty());
+        || associated_text.is_some();
     if control_needs_kitty {
         if let Some(code) = control {
             return Some((code.to_string(), 'u'));
@@ -678,12 +692,9 @@ fn kitty_named_sequence(
     };
 
     if payload.is_empty()
-        && (input.modifiers.bits != 0
+        && (modifiers.bits != 0
             || input.event_type != KeyEventType::Press
-            || input
-                .associated_text
-                .as_deref()
-                .is_some_and(|text| !text.is_empty()))
+            || associated_text.is_some())
     {
         payload.push('1');
     }
@@ -772,11 +783,14 @@ fn append_unicode_alternates(sequence: &mut String, input: &KeyInput, modes: Inp
     if !modes.kitty_keyboard.report_alternate_keys {
         return;
     }
-    if input.shifted_key.is_none() && input.base_layout_key.is_none() {
+    let shifted_key = input
+        .shifted_key
+        .filter(|_| input.modifiers.contains(KeyModifiers::SHIFT));
+    if shifted_key.is_none() && input.base_layout_key.is_none() {
         return;
     }
     sequence.push(':');
-    if let Some(shifted) = input.shifted_key {
+    if let Some(shifted) = shifted_key {
         write!(sequence, "{shifted}").expect("write to String");
     }
     if let Some(base) = input.base_layout_key {
@@ -1221,17 +1235,85 @@ mod tests {
         modes.kitty_keyboard.report_all_keys_as_escape = true;
         modes.kitty_keyboard.report_alternate_keys = true;
         modes.kitty_keyboard.report_associated_text = true;
-        let mut input = key(KeyIdentity::Unicode('a' as u32), KeyModifiers::empty());
+        let mut input = key(KeyIdentity::Unicode('a' as u32), KeyModifiers::SHIFT);
         input.shifted_key = Some('A' as u32);
         input.base_layout_key = Some('a' as u32);
         input.associated_text = Some("A".to_owned());
-        assert_eq!(encode_key(&input, modes).unwrap(), b"\x1b[97:65:97;1;65u");
+        assert_eq!(encode_key(&input, modes).unwrap(), b"\x1b[97:65:97;2;65u");
+
+        input.modifiers = KeyModifiers::empty();
+        assert_eq!(encode_key(&input, modes).unwrap(), b"\x1b[97::97;1;65u");
 
         input.associated_text = Some("\x01".to_owned());
         assert_eq!(
             encode_key(&input, modes),
             Err(InputError::AssociatedTextControl)
         );
+    }
+
+    #[test]
+    fn kitty_functional_keys_use_csi_forms() {
+        let mut modes = InputModeState::default();
+        modes.kitty_keyboard.disambiguate_escape_codes = true;
+        assert_eq!(
+            encode_key(
+                &key(KeyIdentity::Named(NamedKey::F1), KeyModifiers::empty()),
+                modes
+            )
+            .unwrap(),
+            b"\x1b[P"
+        );
+        assert_eq!(
+            encode_key(
+                &key(KeyIdentity::Named(NamedKey::F2), KeyModifiers::empty()),
+                modes
+            )
+            .unwrap(),
+            b"\x1b[Q"
+        );
+        assert_eq!(
+            encode_key(
+                &key(KeyIdentity::Named(NamedKey::F4), KeyModifiers::empty()),
+                modes
+            )
+            .unwrap(),
+            b"\x1b[S"
+        );
+    }
+
+    #[test]
+    fn kitty_lock_modifiers_and_associated_text_require_all_key_reporting() {
+        let mut modes = InputModeState::default();
+        modes.kitty_keyboard.disambiguate_escape_codes = true;
+
+        let locked = key(
+            KeyIdentity::Unicode('a' as u32),
+            KeyModifiers::CAPS_LOCK | KeyModifiers::NUM_LOCK,
+        );
+        assert_eq!(encode_key(&locked, modes).unwrap(), b"a");
+
+        modes.kitty_keyboard.report_all_keys_as_escape = true;
+        assert_eq!(encode_key(&locked, modes).unwrap(), b"\x1b[97;193u");
+
+        let mut enter = key(KeyIdentity::Named(NamedKey::Enter), KeyModifiers::empty());
+        enter.associated_text = Some("x".to_owned());
+        modes.kitty_keyboard.report_associated_text = true;
+        assert_eq!(
+            encode_key(
+                &enter,
+                InputModeState {
+                    kitty_keyboard: KittyKeyboardState {
+                        disambiguate_escape_codes: true,
+                        report_associated_text: true,
+                        ..KittyKeyboardState::default()
+                    },
+                    ..InputModeState::default()
+                }
+            )
+            .unwrap(),
+            b"\r"
+        );
+        assert_eq!(encode_key(&enter, modes).unwrap(), b"\x1b[13;1;120u");
     }
 
     #[test]
