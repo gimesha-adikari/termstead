@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::fmt::{self, Display, Formatter};
+use std::ops::{BitOr, BitOrAssign};
 use std::str::FromStr;
 
 use serde::de::Error as _;
@@ -308,6 +309,293 @@ pub struct TextInputRequest {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TextInputResponse;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum KeyIdentity {
+    Unicode(u32),
+    Named(NamedKey),
+    Unidentified,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum NamedKey {
+    Escape,
+    Enter,
+    Tab,
+    Backspace,
+    Insert,
+    Delete,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    ArrowUp,
+    ArrowDown,
+    ArrowLeft,
+    ArrowRight,
+    F1,
+    F2,
+    F3,
+    F4,
+    F5,
+    F6,
+    F7,
+    F8,
+    F9,
+    F10,
+    F11,
+    F12,
+    F13,
+    F14,
+    F15,
+    F16,
+    F17,
+    F18,
+    F19,
+    F20,
+    F21,
+    F22,
+    F23,
+    F24,
+    F25,
+    F26,
+    F27,
+    F28,
+    F29,
+    F30,
+    F31,
+    F32,
+    F33,
+    F34,
+    F35,
+    Numpad0,
+    Numpad1,
+    Numpad2,
+    Numpad3,
+    Numpad4,
+    Numpad5,
+    Numpad6,
+    Numpad7,
+    Numpad8,
+    Numpad9,
+    NumpadDecimal,
+    NumpadDivide,
+    NumpadMultiply,
+    NumpadSubtract,
+    NumpadAdd,
+    NumpadEnter,
+    NumpadEqual,
+    LeftShift,
+    RightShift,
+    LeftControl,
+    RightControl,
+    LeftAlt,
+    RightAlt,
+    LeftSuper,
+    RightSuper,
+    LeftHyper,
+    RightHyper,
+    LeftMeta,
+    RightMeta,
+    CapsLock,
+    NumLock,
+    ScrollLock,
+    PrintScreen,
+    Pause,
+    ContextMenu,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct KeyModifiers {
+    pub bits: u16,
+}
+
+impl KeyModifiers {
+    pub const SHIFT: Self = Self { bits: 1 << 0 };
+    pub const ALT: Self = Self { bits: 1 << 1 };
+    pub const CONTROL: Self = Self { bits: 1 << 2 };
+    pub const SUPER: Self = Self { bits: 1 << 3 };
+    pub const HYPER: Self = Self { bits: 1 << 4 };
+    pub const META: Self = Self { bits: 1 << 5 };
+    pub const CAPS_LOCK: Self = Self { bits: 1 << 6 };
+    pub const NUM_LOCK: Self = Self { bits: 1 << 7 };
+
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self { bits: 0 }
+    }
+
+    #[must_use]
+    pub const fn from_bits(bits: u16) -> Self {
+        Self { bits }
+    }
+
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        self.bits & other.bits == other.bits
+    }
+
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self {
+            bits: self.bits | other.bits,
+        }
+    }
+}
+
+impl Default for KeyModifiers {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl BitOr for KeyModifiers {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        self.union(rhs)
+    }
+}
+
+impl BitOrAssign for KeyModifiers {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.bits |= rhs.bits;
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum KeyEventType {
+    Press,
+    Repeat,
+    Release,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum KeyLocation {
+    Standard,
+    Left,
+    Right,
+    Numpad,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct KeyInput {
+    pub key: KeyIdentity,
+    pub modifiers: KeyModifiers,
+    pub event_type: KeyEventType,
+    pub location: KeyLocation,
+    pub associated_text: Option<String>,
+    pub shifted_key: Option<u32>,
+    pub base_layout_key: Option<u32>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct KeyInputRequest {
+    pub session_id: SessionId,
+    pub attachment_id: AttachmentId,
+    pub input: KeyInput,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PasteRequest {
+    pub session_id: SessionId,
+    pub attachment_id: AttachmentId,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FocusChangedRequest {
+    pub session_id: SessionId,
+    pub attachment_id: AttachmentId,
+    pub focused: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct InputDispatchResponse {
+    pub forwarded: bool,
+}
+
+pub type KeyInputResponse = InputDispatchResponse;
+pub type PasteResponse = InputDispatchResponse;
+pub type FocusChangedResponse = InputDispatchResponse;
+pub type MouseInputResponse = InputDispatchResponse;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum MouseEventKind {
+    Press,
+    Release,
+    Move,
+    WheelUp,
+    WheelDown,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum MouseButton {
+    Left,
+    Middle,
+    Right,
+    Other(u8),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MouseButtons {
+    pub bits: u16,
+}
+
+impl MouseButtons {
+    pub const LEFT: Self = Self { bits: 1 << 0 };
+    pub const MIDDLE: Self = Self { bits: 1 << 1 };
+    pub const RIGHT: Self = Self { bits: 1 << 2 };
+
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self { bits: 0 }
+    }
+
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        self.bits & other.bits == other.bits
+    }
+}
+
+impl Default for MouseButtons {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl BitOr for MouseButtons {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self {
+            bits: self.bits | rhs.bits,
+        }
+    }
+}
+
+impl BitOrAssign for MouseButtons {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.bits |= rhs.bits;
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MouseInput {
+    pub kind: MouseEventKind,
+    pub button: Option<MouseButton>,
+    pub buttons_down: MouseButtons,
+    pub column: u16,
+    pub row: u16,
+    pub modifiers: KeyModifiers,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MouseInputRequest {
+    pub session_id: SessionId,
+    pub attachment_id: AttachmentId,
+    pub input: MouseInput,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ResizeRequest {

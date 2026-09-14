@@ -705,6 +705,15 @@ dependencies = [
  "alacritty_terminal",
  "serde",
  "terminal-core",
+ "terminal-input",
+ "thiserror",
+]
+
+[[package]]
+name = "terminal-input"
+version = "0.1.0"
+dependencies = [
+ "terminal-core",
  "thiserror",
 ]
 

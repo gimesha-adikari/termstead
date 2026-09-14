@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/terminal-core",
+    "crates/terminal-input",
     "crates/terminal-ipc",
     "crates/terminal-engine",
     "crates/terminal-daemon",

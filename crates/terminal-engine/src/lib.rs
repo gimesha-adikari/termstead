@@ -16,12 +16,17 @@ use alacritty_terminal::event_loop::{EventLoop, EventLoopSendError, EventLoopSen
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::{Cell, Flags};
-use alacritty_terminal::term::{Config, LineDamageBounds, Term, TermDamage};
+use alacritty_terminal::term::{Config, LineDamageBounds, Term, TermDamage, TermMode};
 use alacritty_terminal::tty::{self, Options, Shell};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
 use terminal_core::{
-    CellWire, ColorWire, CreateSessionRequest, CursorWire, FullSnapshot, GridSize, RenderDelta,
-    Revision, RowDelta, SessionId, SessionLifecycle, SessionSummary,
+    CellWire, ColorWire, CreateSessionRequest, CursorWire, FullSnapshot, GridSize,
+    InputDispatchResponse, KeyInput, MouseInput, RenderDelta, Revision, RowDelta, SessionId,
+    SessionLifecycle, SessionSummary,
+};
+use terminal_input::{
+    InputError, InputModeState, KittyKeyboardState, MouseEncoding, MouseTrackingMode, encode_focus,
+    encode_key, encode_mouse, encode_paste,
 };
 use thiserror::Error;
 
@@ -58,6 +63,8 @@ pub enum EngineError {
     Exited,
     #[error("terminal render-state conversion failed: {0}")]
     RenderState(String),
+    #[error("semantic input encoding failed: {0}")]
+    Input(#[from] InputError),
 }
 
 #[derive(Debug)]
@@ -214,8 +221,14 @@ impl Engine {
         let pty = tty::new(&options, window_size, session_window_id(session_id))
             .map_err(EngineError::Pty)?;
         let term_size = EngineTermSize::from(request.size);
+        // Kitty keyboard protocol mode queries and updates are ignored by Alacritty unless the
+        // terminal configuration opts into that parser support.
+        let config = Config {
+            kitty_keyboard: true,
+            ..Config::default()
+        };
         let terminal = Arc::new(FairMutex::new(Term::new(
-            Config::default(),
+            config,
             &term_size,
             listener.clone(),
         )));
@@ -317,6 +330,56 @@ impl EngineHandle {
             .map_err(EngineError::EventLoopSend)
     }
 
+    pub fn send_key(&self, input: &KeyInput) -> Result<InputDispatchResponse, EngineError> {
+        self.encode_and_send(|modes| encode_key(input, modes))
+    }
+
+    pub fn paste(&self, text: &str) -> Result<InputDispatchResponse, EngineError> {
+        self.encode_and_send(|modes| encode_paste(text, modes))
+    }
+
+    pub fn mouse_input(&self, input: &MouseInput) -> Result<InputDispatchResponse, EngineError> {
+        self.encode_and_send(|modes| encode_mouse(input, modes))
+    }
+
+    pub fn set_focus(&self, focused: bool) -> Result<InputDispatchResponse, EngineError> {
+        if self.is_exited() {
+            return Err(EngineError::Exited);
+        }
+        let bytes = {
+            let mut terminal = self.terminal.lock();
+            let modes = input_mode_state_from_term_mode(*terminal.mode());
+            terminal.is_focused = focused;
+            encode_focus(focused, modes)
+        };
+        self.send_encoded_input(bytes)
+    }
+
+    fn encode_and_send<F>(&self, encode: F) -> Result<InputDispatchResponse, EngineError>
+    where
+        F: FnOnce(InputModeState) -> Result<Vec<u8>, InputError>,
+    {
+        if self.is_exited() {
+            return Err(EngineError::Exited);
+        }
+        let bytes = {
+            let terminal = self.terminal.lock();
+            let modes = input_mode_state_from_term_mode(*terminal.mode());
+            encode(modes)?
+        };
+        self.send_encoded_input(bytes)
+    }
+
+    fn send_encoded_input(&self, bytes: Vec<u8>) -> Result<InputDispatchResponse, EngineError> {
+        if bytes.is_empty() {
+            return Ok(InputDispatchResponse { forwarded: false });
+        }
+        self.event_loop_sender
+            .send(Msg::Input(Cow::Owned(bytes)))
+            .map_err(EngineError::EventLoopSend)?;
+        Ok(InputDispatchResponse { forwarded: true })
+    }
+
     pub fn resize(&self, size: GridSize) -> Result<(), EngineError> {
         if !size.is_valid() {
             return Err(EngineError::InvalidSize);
@@ -355,6 +418,46 @@ impl EngineHandle {
         self.event_loop_sender
             .send(Msg::Shutdown)
             .map_err(EngineError::EventLoopSend)
+    }
+}
+
+/// Convert Alacritty's private terminal mode bitset into the project-owned semantic input
+/// state. Input encoding is performed only after taking the authoritative terminal lock; daemon
+/// code never reads raw Alacritty modes or independently encodes input bytes.
+#[must_use]
+pub fn input_mode_state_from_term_mode(mode: TermMode) -> InputModeState {
+    let mouse_tracking = if mode.contains(TermMode::MOUSE_MOTION) {
+        MouseTrackingMode::Motion
+    } else if mode.contains(TermMode::MOUSE_DRAG) {
+        MouseTrackingMode::Drag
+    } else if mode.contains(TermMode::MOUSE_REPORT_CLICK) {
+        MouseTrackingMode::Click
+    } else {
+        MouseTrackingMode::None
+    };
+    let mouse_encoding = if mode.contains(TermMode::SGR_MOUSE) {
+        MouseEncoding::Sgr
+    } else if mode.contains(TermMode::UTF8_MOUSE) {
+        MouseEncoding::Utf8
+    } else {
+        MouseEncoding::Legacy
+    };
+    InputModeState {
+        app_cursor: mode.contains(TermMode::APP_CURSOR),
+        app_keypad: mode.contains(TermMode::APP_KEYPAD),
+        bracketed_paste: mode.contains(TermMode::BRACKETED_PASTE),
+        focus_reporting: mode.contains(TermMode::FOCUS_IN_OUT),
+        alternate_scroll: mode.contains(TermMode::ALTERNATE_SCROLL),
+        alternate_screen: mode.contains(TermMode::ALT_SCREEN),
+        mouse_tracking,
+        mouse_encoding,
+        kitty_keyboard: KittyKeyboardState {
+            disambiguate_escape_codes: mode.contains(TermMode::DISAMBIGUATE_ESC_CODES),
+            report_event_types: mode.contains(TermMode::REPORT_EVENT_TYPES),
+            report_alternate_keys: mode.contains(TermMode::REPORT_ALTERNATE_KEYS),
+            report_all_keys_as_escape: mode.contains(TermMode::REPORT_ALL_KEYS_AS_ESC),
+            report_associated_text: mode.contains(TermMode::REPORT_ASSOCIATED_TEXT),
+        },
     }
 }
 
@@ -978,5 +1081,37 @@ mod tests {
         assert_eq!(delta.rows.len(), 5);
         assert!(delta.rows.iter().all(|row| row.cells.len() == 12));
         term.reset_damage();
+    }
+
+    #[test]
+    fn alacritty_modes_convert_to_project_input_state_once() {
+        let mode = TermMode::APP_CURSOR
+            | TermMode::APP_KEYPAD
+            | TermMode::BRACKETED_PASTE
+            | TermMode::FOCUS_IN_OUT
+            | TermMode::ALTERNATE_SCROLL
+            | TermMode::ALT_SCREEN
+            | TermMode::MOUSE_DRAG
+            | TermMode::SGR_MOUSE
+            | TermMode::DISAMBIGUATE_ESC_CODES
+            | TermMode::REPORT_EVENT_TYPES
+            | TermMode::REPORT_ALTERNATE_KEYS
+            | TermMode::REPORT_ALL_KEYS_AS_ESC
+            | TermMode::REPORT_ASSOCIATED_TEXT;
+        let state = input_mode_state_from_term_mode(mode);
+
+        assert!(state.app_cursor);
+        assert!(state.app_keypad);
+        assert!(state.bracketed_paste);
+        assert!(state.focus_reporting);
+        assert!(state.alternate_scroll);
+        assert!(state.alternate_screen);
+        assert_eq!(state.mouse_tracking, MouseTrackingMode::Drag);
+        assert_eq!(state.mouse_encoding, MouseEncoding::Sgr);
+        assert!(state.kitty_keyboard.disambiguate_escape_codes);
+        assert!(state.kitty_keyboard.report_event_types);
+        assert!(state.kitty_keyboard.report_alternate_keys);
+        assert!(state.kitty_keyboard.report_all_keys_as_escape);
+        assert!(state.kitty_keyboard.report_associated_text);
     }
 }

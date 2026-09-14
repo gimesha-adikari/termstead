@@ -9,4 +9,5 @@ rust-version.workspace = true
 alacritty_terminal.workspace = true
 serde.workspace = true
 terminal-core = { path = "../terminal-core" }
+terminal-input = { path = "../terminal-input" }
 thiserror.workspace = true
