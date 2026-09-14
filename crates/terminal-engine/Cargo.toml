@@ -11,3 +11,10 @@ serde.workspace = true
 terminal-core = { path = "../terminal-core" }
 terminal-input = { path = "../terminal-input" }
 thiserror.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "snapshot"
+harness = false

@@ -10,3 +10,10 @@ postcard.workspace = true
 serde.workspace = true
 terminal-core = { path = "../terminal-core" }
 thiserror.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "ipc"
+harness = false

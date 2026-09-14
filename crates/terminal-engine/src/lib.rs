@@ -105,7 +105,12 @@ struct CommittedRenderState {
 pub struct EngineListener {
     metadata: Arc<Mutex<EngineMetadata>>,
     event_loop_sender: Arc<Mutex<Option<EventLoopSender>>>,
-    events: Sender<EngineEvent>,
+    events: Arc<Mutex<ListenerState>>,
+}
+
+struct ListenerState {
+    events: Option<Sender<EngineEvent>>,
+    child_exit_pending: bool,
 }
 
 impl EngineListener {
@@ -113,7 +118,10 @@ impl EngineListener {
         Self {
             metadata,
             event_loop_sender: Arc::new(Mutex::new(None)),
-            events,
+            events: Arc::new(Mutex::new(ListenerState {
+                events: Some(events),
+                child_exit_pending: false,
+            })),
         }
     }
 
@@ -127,6 +135,9 @@ impl EngineListener {
 
 impl EventListener for EngineListener {
     fn send_event(&self, event: Event) {
+        let child_exit = matches!(event, Event::ChildExit(_));
+        let wakeup = matches!(event, Event::Wakeup);
+        let exit = matches!(event, Event::Exit);
         let translated = match event {
             Event::Wakeup => EngineEvent::Dirty,
             Event::Title(title) => {
@@ -180,7 +191,31 @@ impl EventListener for EngineListener {
             | Event::TextAreaSizeRequest(_) => return,
         };
 
-        let _ = self.events.send(translated);
+        let mut state = self
+            .events
+            .lock()
+            .expect("engine event state mutex poisoned");
+        if child_exit {
+            // Alacritty emits ChildExit, drains final PTY bytes, then emits Wakeup before its
+            // event-loop thread returns. Keep the channel open through that final Wakeup so the
+            // daemon can commit the last render state, then close it to reclaim the per-session
+            // event-dispatch thread even though the exited session remains listed.
+            state.child_exit_pending = true;
+        }
+        let close_after_send = exit || (wakeup && state.child_exit_pending);
+        let sender = state.events.clone();
+        if close_after_send {
+            state.events = None;
+            state.child_exit_pending = false;
+            *self
+                .event_loop_sender
+                .lock()
+                .expect("event-loop sender mutex poisoned") = None;
+        }
+        drop(state);
+        if let Some(sender) = sender {
+            let _ = sender.send(translated);
+        }
     }
 }
 
@@ -188,7 +223,7 @@ impl EventListener for EngineListener {
 pub struct EngineHandle {
     session_id: SessionId,
     terminal: Arc<FairMutex<Term<EngineListener>>>,
-    event_loop_sender: EventLoopSender,
+    event_loop_sender: Arc<Mutex<Option<EventLoopSender>>>,
     metadata: Arc<Mutex<EngineMetadata>>,
 }
 
@@ -237,6 +272,7 @@ impl Engine {
             .map_err(EngineError::EventLoop)?;
         let event_loop_sender = event_loop.channel();
         listener.set_event_loop_sender(event_loop_sender.clone());
+        let event_loop_sender_slot = Arc::clone(&listener.event_loop_sender);
         let _ = event_loop.spawn();
 
         metadata
@@ -248,7 +284,7 @@ impl Engine {
             handle: EngineHandle {
                 session_id,
                 terminal,
-                event_loop_sender,
+                event_loop_sender: event_loop_sender_slot,
                 metadata,
             },
             events: event_receiver,
@@ -325,9 +361,7 @@ impl EngineHandle {
         if self.is_exited() {
             return Err(EngineError::Exited);
         }
-        self.event_loop_sender
-            .send(Msg::Input(Cow::Owned(text.as_bytes().to_vec())))
-            .map_err(EngineError::EventLoopSend)
+        self.send_event_loop_message(Msg::Input(Cow::Owned(text.as_bytes().to_vec())))
     }
 
     pub fn send_key(&self, input: &KeyInput) -> Result<InputDispatchResponse, EngineError> {
@@ -374,10 +408,18 @@ impl EngineHandle {
         if bytes.is_empty() {
             return Ok(InputDispatchResponse { forwarded: false });
         }
-        self.event_loop_sender
-            .send(Msg::Input(Cow::Owned(bytes)))
-            .map_err(EngineError::EventLoopSend)?;
+        self.send_event_loop_message(Msg::Input(Cow::Owned(bytes)))?;
         Ok(InputDispatchResponse { forwarded: true })
+    }
+
+    fn send_event_loop_message(&self, message: Msg) -> Result<(), EngineError> {
+        let sender = self
+            .event_loop_sender
+            .lock()
+            .expect("event-loop sender mutex poisoned")
+            .clone()
+            .ok_or(EngineError::Exited)?;
+        sender.send(message).map_err(EngineError::EventLoopSend)
     }
 
     pub fn resize(&self, size: GridSize) -> Result<(), EngineError> {
@@ -400,9 +442,7 @@ impl EngineHandle {
             metadata.size = size;
         }
 
-        self.event_loop_sender
-            .send(Msg::Resize(to_window_size(size)))
-            .map_err(EngineError::EventLoopSend)
+        self.send_event_loop_message(Msg::Resize(to_window_size(size)))
     }
 
     #[must_use]
@@ -415,9 +455,7 @@ impl EngineHandle {
     }
 
     pub fn shutdown(&self) -> Result<(), EngineError> {
-        self.event_loop_sender
-            .send(Msg::Shutdown)
-            .map_err(EngineError::EventLoopSend)
+        self.send_event_loop_message(Msg::Shutdown)
     }
 }
 

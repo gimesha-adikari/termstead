@@ -54,6 +54,11 @@ impl DaemonProcess {
         UnixStream::connect(&self.socket).expect("connect raw client")
     }
 
+    #[allow(dead_code)]
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     pub fn create_session(&self) -> SessionId {
         let mut client = self.client();
         client
@@ -71,6 +76,7 @@ impl DaemonProcess {
             .session_id
     }
 
+    #[allow(dead_code)]
     pub fn probe_path() -> &'static str {
         env!("CARGO_BIN_EXE_termprobe")
     }
