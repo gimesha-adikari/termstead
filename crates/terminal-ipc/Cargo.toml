@@ -1,0 +1,12 @@
+[package]
+name = "terminal-ipc"
+description = "Unix-socket IPC framing and client transport for Termstead"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+postcard.workspace = true
+serde.workspace = true
+terminal-core = { path = "../terminal-core" }
+thiserror.workspace = true

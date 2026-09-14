@@ -1,0 +1,12 @@
+[package]
+name = "terminal-engine"
+description = "Alacritty-backed terminal engine for Termstead"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+alacritty_terminal.workspace = true
+serde.workspace = true
+terminal-core = { path = "../terminal-core" }
+thiserror.workspace = true

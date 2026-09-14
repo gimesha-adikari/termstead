@@ -1,0 +1,21 @@
+[package]
+name = "terminal-daemon"
+description = "Termstead terminal daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+clap.workspace = true
+serde.workspace = true
+terminal-core = { path = "../terminal-core" }
+terminal-engine = { path = "../terminal-engine" }
+terminal-ipc = { path = "../terminal-ipc" }
+thiserror.workspace = true
+
+[[bin]]
+name = "terminald"
+path = "src/bin/terminald.rs"
+
+[dev-dependencies]
+terminal-ipc = { path = "../terminal-ipc" }

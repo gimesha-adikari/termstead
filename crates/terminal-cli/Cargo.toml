@@ -1,0 +1,16 @@
+[package]
+name = "terminal-cli"
+description = "Termstead control utility"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+clap.workspace = true
+terminal-core = { path = "../terminal-core" }
+terminal-ipc = { path = "../terminal-ipc" }
+thiserror.workspace = true
+
+[[bin]]
+name = "termctl"
+path = "src/main.rs"
