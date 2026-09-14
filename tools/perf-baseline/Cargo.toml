@@ -1,0 +1,19 @@
+[package]
+name = "termstead-performance"
+description = "Linux performance and reliability baseline tools for Termstead"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+clap.workspace = true
+terminal-core = { path = "../../crates/terminal-core" }
+terminal-ipc = { path = "../../crates/terminal-ipc" }
+
+[[bin]]
+name = "termstead-perf"
+path = "src/main.rs"
+
+[[bin]]
+name = "termstead-output"
+path = "src/bin/termstead-output.rs"

@@ -8,3 +8,10 @@ rust-version.workspace = true
 [dependencies]
 terminal-core = { path = "../terminal-core" }
 thiserror.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "input"
+harness = false
