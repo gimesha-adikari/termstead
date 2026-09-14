@@ -38,7 +38,7 @@ impl DaemonProcess {
             .expect("start terminald");
         let mut process = Self { child, socket };
         for _ in 0..200 {
-            if process.socket.exists() {
+            if process.socket.exists() && UnixStream::connect(&process.socket).is_ok() {
                 return process;
             }
             if process.child.try_wait().expect("check terminald").is_some() {

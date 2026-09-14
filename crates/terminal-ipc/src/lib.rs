@@ -11,12 +11,23 @@ use thiserror::Error;
 
 pub const FRAME_MAGIC: u32 = 0x5445_524d;
 pub const PROTOCOL_MAJOR: u16 = 1;
-pub const PROTOCOL_MINOR: u16 = 0;
+pub const PROTOCOL_MINOR: u16 = 1;
+pub const MIN_PROTOCOL_MINOR: u16 = 0;
 pub const MAX_FRAME_BODY: usize = 16 * 1024 * 1024;
 pub const FRAME_HEADER_LEN: usize = 20;
 
 /// The client and daemon both support the Phase 1A request/recovery delta path.
 pub const CAP_RENDER_DELTA_V1: u64 = 1 << 0;
+pub const CAP_SEMANTIC_KEY_INPUT_V1: u64 = 1 << 1;
+pub const CAP_PASTE_V1: u64 = 1 << 2;
+pub const CAP_FOCUS_INPUT_V1: u64 = 1 << 3;
+pub const CAP_MOUSE_INPUT_V1: u64 = 1 << 4;
+
+pub const CAPABILITIES_V1: u64 = CAP_RENDER_DELTA_V1
+    | CAP_SEMANTIC_KEY_INPUT_V1
+    | CAP_PASTE_V1
+    | CAP_FOCUS_INPUT_V1
+    | CAP_MOUSE_INPUT_V1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FrameHeader {
@@ -182,10 +193,18 @@ pub enum MessageKind {
     TextInputResponse = 31,
     ResizeRequest = 32,
     ResizeResponse = 33,
+    KeyInputRequest = 34,
+    KeyInputResponse = 35,
+    PasteRequest = 36,
+    PasteResponse = 37,
+    FocusChangedRequest = 38,
+    FocusChangedResponse = 39,
     SnapshotRequest = 40,
     SnapshotResponse = 41,
     RequestDeltasRequest = 42,
     RequestDeltasResponse = 43,
+    MouseInputRequest = 44,
+    MouseInputResponse = 45,
     ChildExitedEvent = 50,
     TitleChangedEvent = 51,
     BellEvent = 52,
@@ -216,10 +235,18 @@ impl TryFrom<u16> for MessageKind {
             31 => Self::TextInputResponse,
             32 => Self::ResizeRequest,
             33 => Self::ResizeResponse,
+            34 => Self::KeyInputRequest,
+            35 => Self::KeyInputResponse,
+            36 => Self::PasteRequest,
+            37 => Self::PasteResponse,
+            38 => Self::FocusChangedRequest,
+            39 => Self::FocusChangedResponse,
             40 => Self::SnapshotRequest,
             41 => Self::SnapshotResponse,
             42 => Self::RequestDeltasRequest,
             43 => Self::RequestDeltasResponse,
+            44 => Self::MouseInputRequest,
+            45 => Self::MouseInputResponse,
             50 => Self::ChildExitedEvent,
             51 => Self::TitleChangedEvent,
             52 => Self::BellEvent,
@@ -287,6 +314,13 @@ pub enum ClientError {
     },
     #[error("response request id {actual} does not match {expected}")]
     RequestIdMismatch { expected: u64, actual: u64 },
+    #[error(
+        "protocol minor negotiation failed: daemon minor {daemon_minor}, minimum client minor {minimum_client_minor}"
+    )]
+    ProtocolMinorMismatch {
+        daemon_minor: u16,
+        minimum_client_minor: u16,
+    },
 }
 
 pub struct Client {
@@ -315,8 +349,8 @@ impl Client {
         let hello = ClientHello {
             protocol_minor: PROTOCOL_MINOR,
             client_version: env!("CARGO_PKG_VERSION").to_owned(),
-            minimum_daemon_minor: PROTOCOL_MINOR,
-            capabilities: CAP_RENDER_DELTA_V1,
+            minimum_daemon_minor: MIN_PROTOCOL_MINOR,
+            capabilities: CAPABILITIES_V1,
         };
         write_message(
             &mut self.writer,
@@ -347,6 +381,15 @@ impl Client {
                 });
             }
             let daemon_hello: DaemonHello = decode_body(&frame.body)?;
+            if daemon_hello.protocol_minor < hello.minimum_daemon_minor
+                || daemon_hello.protocol_minor > PROTOCOL_MINOR
+                || daemon_hello.minimum_client_minor > hello.protocol_minor
+            {
+                return Err(ClientError::ProtocolMinorMismatch {
+                    daemon_minor: daemon_hello.protocol_minor,
+                    minimum_client_minor: daemon_hello.minimum_client_minor,
+                });
+            }
             self.daemon_capabilities = daemon_hello.capabilities;
             return Ok(());
         }
@@ -513,5 +556,33 @@ mod tests {
     #[test]
     fn render_delta_capability_is_a_single_stable_bit() {
         assert_eq!(CAP_RENDER_DELTA_V1, 1);
+    }
+
+    #[test]
+    fn semantic_input_message_ids_are_stable_and_do_not_shift_existing_ids() {
+        assert_eq!(MessageKind::KeyInputRequest as u16, 34);
+        assert_eq!(MessageKind::KeyInputResponse as u16, 35);
+        assert_eq!(MessageKind::PasteRequest as u16, 36);
+        assert_eq!(MessageKind::PasteResponse as u16, 37);
+        assert_eq!(MessageKind::FocusChangedRequest as u16, 38);
+        assert_eq!(MessageKind::FocusChangedResponse as u16, 39);
+        assert_eq!(MessageKind::MouseInputRequest as u16, 44);
+        assert_eq!(MessageKind::MouseInputResponse as u16, 45);
+        assert_eq!(MessageKind::SnapshotRequest as u16, 40);
+        assert_eq!(MessageKind::RequestDeltasRequest as u16, 42);
+        assert_eq!(MessageKind::RenderDeltaEvent as u16, 53);
+        for value in [34, 35, 36, 37, 38, 39, 44, 45] {
+            assert_eq!(MessageKind::try_from(value).unwrap() as u16, value);
+        }
+    }
+
+    #[test]
+    fn semantic_input_capabilities_are_independent_bits() {
+        assert_eq!(CAP_SEMANTIC_KEY_INPUT_V1, 1 << 1);
+        assert_eq!(CAP_PASTE_V1, 1 << 2);
+        assert_eq!(CAP_FOCUS_INPUT_V1, 1 << 3);
+        assert_eq!(CAP_MOUSE_INPUT_V1, 1 << 4);
+        assert_eq!(CAPABILITIES_V1 & CAP_RENDER_DELTA_V1, CAP_RENDER_DELTA_V1);
+        assert_eq!(CAPABILITIES_V1.count_ones(), 5);
     }
 }

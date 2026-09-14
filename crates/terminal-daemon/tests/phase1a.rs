@@ -1,6 +1,7 @@
 #![cfg(target_os = "linux")]
 
 use std::fs;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -37,7 +38,7 @@ impl DaemonProcess {
             .expect("start terminald");
         let mut process = Self { child, socket };
         for _ in 0..200 {
-            if process.socket.exists() {
+            if process.socket.exists() && UnixStream::connect(&process.socket).is_ok() {
                 return process;
             }
             if process.child.try_wait().expect("check terminald").is_some() {
@@ -233,7 +234,11 @@ fn drain_deltas_until_quiet(
     from_revision: terminal_core::Revision,
 ) -> Vec<RenderDelta> {
     let deadline = Instant::now() + Duration::from_secs(3);
-    let mut quiet_deadline = Instant::now() + Duration::from_millis(100);
+    // A shell can emit the command echo, mode transition, command output, and prompt in
+    // separate PTY wakeups. Wait long enough for that final prompt before comparing against a
+    // fresh snapshot; returning on the first quiet gap makes this equivalence test flaky under
+    // parallel workspace load.
+    let mut quiet_deadline = Instant::now() + Duration::from_millis(500);
     let mut current = from_revision;
     let mut collected = Vec::new();
 
@@ -246,7 +251,7 @@ fn drain_deltas_until_quiet(
                 assert_chain(&deltas, current);
                 current = current_revision;
                 collected.extend(deltas);
-                quiet_deadline = Instant::now() + Duration::from_millis(100);
+                quiet_deadline = Instant::now() + Duration::from_millis(500);
             }
             DeltaSyncResponse::Deltas { .. } if Instant::now() >= quiet_deadline => {
                 return collected;
@@ -505,7 +510,8 @@ fn alternate_screen_deltas_restore_the_primary_snapshot() {
         controller_id,
         "printf '\\033[?1049h'; printf '\\101\\114\\124\\055\\123\\103\\122\\105\\105\\116'\n",
     );
-    let enter_deltas = wait_for_deltas(&mut observer, session_id, observer_id, base.revision);
+    let enter_deltas =
+        drain_deltas_until_quiet(&mut observer, session_id, observer_id, base.revision);
     let mut alternate = base.clone();
     for delta in &enter_deltas {
         apply_delta(&mut alternate, delta);
@@ -519,7 +525,8 @@ fn alternate_screen_deltas_restore_the_primary_snapshot() {
         controller_id,
         "printf '\\033[?1049l'\n",
     );
-    let leave_deltas = wait_for_deltas(&mut observer, session_id, observer_id, alternate.revision);
+    let leave_deltas =
+        drain_deltas_until_quiet(&mut observer, session_id, observer_id, alternate.revision);
     for delta in &leave_deltas {
         apply_delta(&mut alternate, delta);
     }

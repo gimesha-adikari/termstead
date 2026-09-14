@@ -1,0 +1,10 @@
+[package]
+name = "terminal-input"
+description = "Termstead semantic terminal input encoders"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+terminal-core = { path = "../terminal-core" }
+thiserror.workspace = true

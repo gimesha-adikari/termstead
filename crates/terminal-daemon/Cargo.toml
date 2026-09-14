@@ -17,5 +17,9 @@ thiserror.workspace = true
 name = "terminald"
 path = "src/bin/terminald.rs"
 
+[[bin]]
+name = "termprobe"
+path = "src/bin/termprobe.rs"
+
 [dev-dependencies]
 terminal-ipc = { path = "../terminal-ipc" }

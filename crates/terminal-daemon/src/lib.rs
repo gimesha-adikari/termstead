@@ -18,15 +18,16 @@ use terminal_core::{
     AcquireControlRequest, AcquireControlResponse, AttachSessionRequest, AttachSessionResponse,
     BellEvent, ChildExitedEvent, ClientHello, CreateSessionRequest, CreateSessionResponse,
     DaemonHello, DeltaSyncResponse, DetachSessionRequest, DetachSessionResponse, ErrorCode,
-    ErrorResponse, FullSnapshot, ListSessionsRequest, ListSessionsResponse, ReleaseControlRequest,
-    ReleaseControlResponse, RenderDelta, RequestDeltasRequest, ResizeRequest, ResizeResponse,
-    SessionId, SessionSummary, SnapshotRequest, SnapshotResponse, TextInputRequest,
-    TextInputResponse, TitleChangedEvent,
+    ErrorResponse, FocusChangedRequest, FullSnapshot, InputDispatchResponse, KeyInputRequest,
+    ListSessionsRequest, ListSessionsResponse, MouseInputRequest, PasteRequest,
+    ReleaseControlRequest, ReleaseControlResponse, RenderDelta, RequestDeltasRequest,
+    ResizeRequest, ResizeResponse, SessionId, SessionSummary, SnapshotRequest, SnapshotResponse,
+    TextInputRequest, TextInputResponse, TitleChangedEvent,
 };
 use terminal_engine::{Engine, EngineError, EngineEvent, EngineHandle};
 use terminal_ipc::{
-    CAP_RENDER_DELTA_V1, FrameError, MessageKind, PROTOCOL_MINOR, decode_body, encode_body,
-    read_frame, write_message,
+    CAPABILITIES_V1, FrameError, MIN_PROTOCOL_MINOR, MessageKind, PROTOCOL_MINOR, decode_body,
+    encode_body, read_frame, write_message,
 };
 use thiserror::Error;
 
@@ -455,6 +456,58 @@ impl Session {
         Ok(())
     }
 
+    fn send_key(
+        &self,
+        connection_id: u64,
+        attachment_id: terminal_core::AttachmentId,
+        request: &KeyInputRequest,
+    ) -> Result<InputDispatchResponse, RequestError> {
+        let access = self.access.lock().expect("session access mutex poisoned");
+        ensure_controller(&access, connection_id, attachment_id)?;
+        self.engine
+            .send_key(&request.input)
+            .map_err(RequestError::from_engine)
+    }
+
+    fn paste(
+        &self,
+        connection_id: u64,
+        attachment_id: terminal_core::AttachmentId,
+        request: &PasteRequest,
+    ) -> Result<InputDispatchResponse, RequestError> {
+        let access = self.access.lock().expect("session access mutex poisoned");
+        ensure_controller(&access, connection_id, attachment_id)?;
+        self.engine
+            .paste(&request.text)
+            .map_err(RequestError::from_engine)
+    }
+
+    fn focus_changed(
+        &self,
+        connection_id: u64,
+        attachment_id: terminal_core::AttachmentId,
+        request: &FocusChangedRequest,
+    ) -> Result<InputDispatchResponse, RequestError> {
+        let access = self.access.lock().expect("session access mutex poisoned");
+        ensure_controller(&access, connection_id, attachment_id)?;
+        self.engine
+            .set_focus(request.focused)
+            .map_err(RequestError::from_engine)
+    }
+
+    fn mouse_input(
+        &self,
+        connection_id: u64,
+        attachment_id: terminal_core::AttachmentId,
+        input: &terminal_core::MouseInput,
+    ) -> Result<InputDispatchResponse, RequestError> {
+        let access = self.access.lock().expect("session access mutex poisoned");
+        ensure_controller(&access, connection_id, attachment_id)?;
+        self.engine
+            .mouse_input(input)
+            .map_err(RequestError::from_engine)
+    }
+
     fn snapshot(
         &self,
         connection_id: u64,
@@ -703,6 +756,7 @@ impl RequestError {
             | EngineError::EventLoop(_)
             | EngineError::EventLoopSend(_)
             | EngineError::RenderState(_) => ErrorCode::Internal,
+            EngineError::Input(_) => ErrorCode::BadRequest,
         };
         Self::new(code, error.to_string())
     }
@@ -848,8 +902,8 @@ fn handle_connection(stream: UnixStream, manager: SessionManager, connection_id:
     let daemon_hello = DaemonHello {
         protocol_minor: PROTOCOL_MINOR,
         daemon_version: DAEMON_VERSION.to_owned(),
-        minimum_client_minor: PROTOCOL_MINOR,
-        capabilities: CAP_RENDER_DELTA_V1,
+        minimum_client_minor: MIN_PROTOCOL_MINOR,
+        capabilities: CAPABILITIES_V1,
     };
     if send_message(
         &writer,
@@ -976,6 +1030,31 @@ fn dispatch_request(
             session.resize(connection_id, request.attachment_id, request.size)?;
             prepared_response(MessageKind::ResizeResponse, &ResizeResponse)
         }
+        MessageKind::KeyInputRequest => {
+            let request: KeyInputRequest = decode_request(body)?;
+            let session = manager.get(request.session_id)?;
+            let response = session.send_key(connection_id, request.attachment_id, &request)?;
+            prepared_response(MessageKind::KeyInputResponse, &response)
+        }
+        MessageKind::PasteRequest => {
+            let request: PasteRequest = decode_request(body)?;
+            let session = manager.get(request.session_id)?;
+            let response = session.paste(connection_id, request.attachment_id, &request)?;
+            prepared_response(MessageKind::PasteResponse, &response)
+        }
+        MessageKind::FocusChangedRequest => {
+            let request: FocusChangedRequest = decode_request(body)?;
+            let session = manager.get(request.session_id)?;
+            let response = session.focus_changed(connection_id, request.attachment_id, &request)?;
+            prepared_response(MessageKind::FocusChangedResponse, &response)
+        }
+        MessageKind::MouseInputRequest => {
+            let request: MouseInputRequest = decode_request(body)?;
+            let session = manager.get(request.session_id)?;
+            let response =
+                session.mouse_input(connection_id, request.attachment_id, &request.input)?;
+            prepared_response(MessageKind::MouseInputResponse, &response)
+        }
         MessageKind::SnapshotRequest => {
             let request: SnapshotRequest = decode_request(body)?;
             let session = manager.get(request.session_id)?;
@@ -1006,6 +1085,10 @@ fn dispatch_request(
         | MessageKind::ReleaseControlResponse
         | MessageKind::TextInputResponse
         | MessageKind::ResizeResponse
+        | MessageKind::KeyInputResponse
+        | MessageKind::PasteResponse
+        | MessageKind::FocusChangedResponse
+        | MessageKind::MouseInputResponse
         | MessageKind::SnapshotResponse
         | MessageKind::RequestDeltasResponse
         | MessageKind::ChildExitedEvent
