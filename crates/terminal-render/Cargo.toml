@@ -1,0 +1,17 @@
+[package]
+name = "terminal-render"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+description = "GPUI terminal model and renderer for Termstead"
+build = "build.rs"
+
+[features]
+default = ["wayland"]
+wayland = ["gpui/wayland"]
+x11 = ["gpui/x11"]
+
+[dependencies]
+gpui = { version = "=0.2.2", default-features = false }
+terminal-core = { path = "../terminal-core" }
