@@ -7891,6 +7891,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "terminal-app"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "gpui",
+ "terminal-core",
+ "terminal-ipc",
+ "terminal-render",
+]
+
+[[package]]
 name = "terminal-cli"
 version = "0.1.0"
 dependencies = [
@@ -7950,6 +7961,14 @@ dependencies = [
  "serde",
  "terminal-core",
  "thiserror 2.0.20",
+]
+
+[[package]]
+name = "terminal-render"
+version = "0.1.0"
+dependencies = [
+ "gpui",
+ "terminal-core",
 ]
 
 [[package]]

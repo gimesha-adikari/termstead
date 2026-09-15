@@ -6,6 +6,8 @@ members = [
     "crates/terminal-engine",
     "crates/terminal-daemon",
     "crates/terminal-cli",
+    "crates/terminal-render",
+    "crates/terminal-app",
     "tools/perf-baseline",
     "experiments/ui-common",
     "experiments/gpui-proof",
