@@ -98,12 +98,32 @@ impl ProofView {
             origin: bounds.origin,
             size: size(px(width as f32), px(height as f32)),
         };
+        if plan.painted_cells == 0 && plan.selection_count == 0 && plan.cursor_count == 0 {
+            // A hidden terminal has no visible layers. Avoid even submitting the
+            // background quad; its parent surface already supplies the shell color.
+            return;
+        }
         window.with_content_mask(
             Some(ContentMask {
                 bounds: terminal_bounds,
             }),
             |window| {
                 window.paint_quad(fill(terminal_bounds, rgb(0x0f121a)));
+                if plan.selection_count > 0 {
+                    let selection = cell_pixel_rect(2, 6, scale);
+                    let selection_bounds = Bounds {
+                        origin: point(
+                            bounds.origin.x + px(selection.x as f32),
+                            bounds.origin.y + px(selection.y as f32),
+                        ),
+                        size: size(
+                            px(selection.width as f32 * 12.0),
+                            px(selection.height as f32),
+                        ),
+                    };
+                    // Selection is a background layer and must be below glyphs.
+                    window.paint_quad(fill(selection_bounds, rgb(0x264f78)));
+                }
                 for dirty in &plan.dirty_rects {
                     let row_end = (dirty.row + dirty.rows).min(grid.rows);
                     let column_end = (dirty.column + dirty.columns).min(grid.columns);
@@ -187,20 +207,6 @@ impl ProofView {
                     }
                 }
 
-                if plan.selection_count > 0 {
-                    let selection = cell_pixel_rect(2, 6, scale);
-                    let selection_bounds = Bounds {
-                        origin: point(
-                            bounds.origin.x + px(selection.x as f32),
-                            bounds.origin.y + px(selection.y as f32),
-                        ),
-                        size: size(
-                            px(selection.width as f32 * 12.0),
-                            px(selection.height as f32),
-                        ),
-                    };
-                    window.paint_quad(fill(selection_bounds, rgb(0x264f78)));
-                }
                 if plan.cursor_count > 0 && grid.cursor.visible {
                     let cursor = cell_pixel_rect(grid.cursor.column, grid.cursor.row, scale);
                     let cursor_bounds = Bounds {
