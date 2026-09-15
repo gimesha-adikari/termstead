@@ -1,0 +1,28 @@
+[package]
+name = "terminal-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+description = "Minimal production GPUI client for Termstead"
+build = "build.rs"
+
+[features]
+default = ["wayland"]
+wayland = ["gpui/wayland", "termstead-terminal-render/wayland"]
+x11 = ["gpui/x11", "termstead-terminal-render/x11"]
+
+[dependencies]
+clap.workspace = true
+gpui = { version = "=0.2.2", default-features = false }
+terminal-core = { path = "../terminal-core" }
+terminal-ipc = { path = "../terminal-ipc" }
+termstead-terminal-render = { package = "terminal-render", path = "../terminal-render" }
+
+[lib]
+name = "termstead_terminal_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "termstead"
+path = "src/main.rs"

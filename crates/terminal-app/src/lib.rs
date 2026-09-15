@@ -1,0 +1,1368 @@
+#![forbid(unsafe_code)]
+
+use std::collections::VecDeque;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use clap::Parser;
+use gpui::{
+    App, Application, Bounds, Context, ElementInputHandler, FocusHandle, KeyDownEvent, KeyUpEvent,
+    ModifiersChangedEvent, MouseButton as GpuiMouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Point, Render, ScrollDelta, ScrollWheelEvent, Subscription, Timer,
+    UTF16Selection, Window, WindowBounds, WindowOptions, canvas, div, prelude::*, px, rgb, size,
+};
+use terminal_core::{
+    AcquireControlRequest, AcquireControlResponse, AttachSessionRequest, AttachSessionResponse,
+    CreateSessionRequest, CreateSessionResponse, DeltaSyncResponse, FocusChangedRequest,
+    FullSnapshot, GridSize, KeyInput, ListSessionsRequest, ListSessionsResponse, MouseButton,
+    MouseButtons, MouseEventKind, MouseInput, MouseInputRequest, PasteRequest, RenderDelta,
+    RequestDeltasRequest, Revision, SessionId, SessionLifecycle, SnapshotRequest, SnapshotResponse,
+    TextInputRequest,
+};
+use terminal_ipc::{
+    CAP_FOCUS_INPUT_V1, CAP_MOUSE_INPUT_V1, CAP_PASTE_V1, CAP_RENDER_DELTA_V1,
+    CAP_SEMANTIC_KEY_INPUT_V1, CAPABILITIES_V1, Client, ClientError, MessageKind,
+};
+use termstead_terminal_render::{
+    GridGeometry, KeyEventSample, KeyModifierSample, PaintStats, TerminalModel,
+    TerminalRenderConfig, TerminalRenderer, cursor_rect, grid_size_for_viewport,
+    key_input_from_sample,
+};
+
+const UI_PUMP_INTERVAL: Duration = Duration::from_millis(33);
+const IPC_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const RESIZE_DEBOUNCE: Duration = Duration::from_millis(60);
+const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
+const CLIPBOARD_TEST_TEXT: &str = "termstead clipboard viability";
+
+/// Start the minimal production terminal client.
+pub fn run() -> Result<(), String> {
+    run_with_args(AppArgs::parse())
+}
+
+#[derive(Clone, Debug, Parser)]
+#[command(name = "termstead", about = "Termstead terminal client")]
+pub struct AppArgs {
+    /// Unix socket exposed by terminald.
+    #[arg(long)]
+    pub socket: Option<PathBuf>,
+    /// Attach to an existing 32-character hexadecimal session id.
+    #[arg(long, conflicts_with = "new")]
+    pub session: Option<String>,
+    /// Create a fresh daemon-owned session instead of reusing the first one.
+    #[arg(long)]
+    pub new: bool,
+    /// Monospace font family used by the GPUI renderer.
+    #[arg(long, default_value = "DejaVu Sans Mono")]
+    pub font: String,
+    /// Font size in logical pixels.
+    #[arg(long, default_value_t = 14.0)]
+    pub font_size: f32,
+    /// Test-only bounded runtime useful for smoke/performance measurements.
+    #[arg(long)]
+    pub exit_after_ms: Option<u64>,
+    /// Exercise the GPUI clipboard write and semantic PasteRequest path.
+    /// The synchronous Wayland read exposed by GPUI 0.2.2 is intentionally
+    /// not invoked by this bounded probe; see `clipboard_test`.
+    #[arg(long)]
+    pub clipboard_test: bool,
+}
+
+#[derive(Clone, Debug)]
+enum WorkerCommand {
+    Acknowledge(Revision),
+    RequestSnapshot,
+    Text(String),
+    Key(KeyInput),
+    Paste(String),
+    Focus(bool),
+    Mouse(MouseInput),
+    Resize(GridSize),
+}
+
+#[derive(Clone, Debug)]
+enum WorkerUpdate {
+    Snapshot(FullSnapshot),
+    Deltas {
+        deltas: Vec<RenderDelta>,
+        current_revision: Revision,
+    },
+    Error(String),
+    Disconnected(String),
+}
+
+/// A bounded, non-blocking command handle shared by GPUI event callbacks.
+#[derive(Clone)]
+struct WorkerHandle {
+    commands: SyncSender<WorkerCommand>,
+    updates: Arc<Mutex<Receiver<WorkerUpdate>>>,
+}
+
+impl WorkerHandle {
+    fn start(args: &AppArgs) -> Result<(Self, FullSnapshot), String> {
+        let (command_sender, command_receiver) = mpsc::sync_channel(128);
+        let (update_sender, update_receiver) = mpsc::sync_channel(32);
+        let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
+        let worker_args = args.clone();
+        thread::Builder::new()
+            .name("termstead-ipc-client".to_owned())
+            .spawn(move || match connect_session(&worker_args) {
+                Ok((client, binding, snapshot)) => {
+                    let _ = ready_sender.send(Ok(snapshot.clone()));
+                    worker_loop(
+                        client,
+                        binding,
+                        snapshot.revision,
+                        command_receiver,
+                        update_sender,
+                    );
+                }
+                Err(error) => {
+                    let _ = ready_sender.send(Err(error));
+                }
+            })
+            .map_err(|error| format!("failed to start IPC worker: {error}"))?;
+
+        let snapshot = ready_receiver
+            .recv()
+            .map_err(|_| "terminald IPC worker exited before connecting".to_owned())??;
+        Ok((
+            Self {
+                commands: command_sender,
+                updates: Arc::new(Mutex::new(update_receiver)),
+            },
+            snapshot,
+        ))
+    }
+
+    fn try_send(&self, command: WorkerCommand) -> bool {
+        match self.commands.try_send(command) {
+            Ok(()) => true,
+            Err(TrySendError::Full(WorkerCommand::Mouse(input)))
+                if input.kind == MouseEventKind::Move =>
+            {
+                false
+            }
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => false,
+        }
+    }
+
+    fn drain(&self) -> Vec<WorkerUpdate> {
+        let Ok(receiver) = self.updates.lock() else {
+            return Vec::new();
+        };
+        let mut updates = Vec::new();
+        while let Ok(update) = receiver.try_recv() {
+            updates.push(update);
+        }
+        updates
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SessionBinding {
+    session_id: SessionId,
+    attachment_id: terminal_core::AttachmentId,
+}
+
+fn connect_session(args: &AppArgs) -> Result<(Client, SessionBinding, FullSnapshot), String> {
+    let socket = args.socket.clone().unwrap_or_else(default_socket_path);
+    let mut client = Client::connect(&socket).map_err(|error| connection_error(&socket, error))?;
+    let capabilities = client.daemon_capabilities();
+    let required = CAP_RENDER_DELTA_V1
+        | CAP_SEMANTIC_KEY_INPUT_V1
+        | CAP_PASTE_V1
+        | CAP_FOCUS_INPUT_V1
+        | CAP_MOUSE_INPUT_V1;
+    if capabilities & required != required {
+        return Err(format!(
+            "terminald at {} lacks required Phase 1 client capabilities (got 0x{capabilities:x}, need 0x{required:x})",
+            socket.display()
+        ));
+    }
+    if capabilities & CAPABILITIES_V1 != CAPABILITIES_V1 {
+        return Err("terminald capability negotiation returned an incompatible set".to_owned());
+    }
+
+    let session_id = if args.new {
+        let response: CreateSessionResponse = client
+            .request(
+                MessageKind::CreateSessionRequest,
+                MessageKind::CreateSessionResponse,
+                &CreateSessionRequest {
+                    cwd: None,
+                    shell: None,
+                    argv: Vec::new(),
+                    size: GridSize::default(),
+                },
+            )
+            .map_err(|error| format!("failed to create a terminal session: {error}"))?;
+        response.session_id
+    } else if let Some(session) = &args.session {
+        session
+            .parse::<SessionId>()
+            .map_err(|error| format!("invalid --session value {session:?}: {error}"))?
+    } else {
+        let response: ListSessionsResponse = client
+            .request(
+                MessageKind::ListSessionsRequest,
+                MessageKind::ListSessionsResponse,
+                &ListSessionsRequest,
+            )
+            .map_err(|error| format!("failed to list terminal sessions: {error}"))?;
+        response
+            .sessions
+            .into_iter()
+            .find(|session| session.lifecycle != SessionLifecycle::Exited)
+            .map(|session| session.session_id)
+            .ok_or_else(|| "terminald has no running sessions; retry with --new".to_owned())?
+    };
+
+    let attached: AttachSessionResponse = client
+        .request(
+            MessageKind::AttachSessionRequest,
+            MessageKind::AttachSessionResponse,
+            &AttachSessionRequest { session_id },
+        )
+        .map_err(|error| format!("failed to attach session {session_id}: {error}"))?;
+    let binding = SessionBinding {
+        session_id,
+        attachment_id: attached.attachment_id,
+    };
+    let _: AcquireControlResponse = client
+        .request(
+            MessageKind::AcquireControlRequest,
+            MessageKind::AcquireControlResponse,
+            &AcquireControlRequest {
+                session_id,
+                attachment_id: attached.attachment_id,
+            },
+        )
+        .map_err(|error| format!("failed to acquire terminal control: {error}"))?;
+
+    let mut last_error = None;
+    for _ in 0..20 {
+        match client.request::<SnapshotRequest, SnapshotResponse>(
+            MessageKind::SnapshotRequest,
+            MessageKind::SnapshotResponse,
+            &SnapshotRequest {
+                session_id,
+                attachment_id: attached.attachment_id,
+            },
+        ) {
+            Ok(response) => return Ok((client, binding, response.snapshot)),
+            Err(error) => {
+                last_error = Some(error);
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    Err(format!(
+        "failed to obtain the initial terminal snapshot: {}",
+        last_error
+            .map(|error| error.to_string())
+            .unwrap_or_else(|| "unknown IPC error".to_owned())
+    ))
+}
+
+fn worker_loop(
+    mut client: Client,
+    binding: SessionBinding,
+    initial_revision: Revision,
+    commands: Receiver<WorkerCommand>,
+    updates: SyncSender<WorkerUpdate>,
+) {
+    let mut acknowledged_revision = initial_revision;
+    let mut in_flight_revision = initial_revision;
+    let mut awaiting_acknowledgement = false;
+    let mut quit = false;
+    while !quit {
+        let timeout = if awaiting_acknowledgement {
+            IPC_IDLE_POLL_INTERVAL
+        } else {
+            Duration::from_millis(1)
+        };
+        match commands.recv_timeout(timeout) {
+            Ok(command) => match command {
+                WorkerCommand::Acknowledge(revision) => {
+                    if !awaiting_acknowledgement || revision == in_flight_revision {
+                        acknowledged_revision = revision;
+                        awaiting_acknowledgement = false;
+                    }
+                }
+                WorkerCommand::RequestSnapshot => match request_snapshot(&mut client, binding) {
+                    Ok(snapshot) => {
+                        in_flight_revision = snapshot.revision;
+                        awaiting_acknowledgement = true;
+                        if updates.send(WorkerUpdate::Snapshot(snapshot)).is_err() {
+                            quit = true;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = updates.send(WorkerUpdate::Disconnected(error.to_string()));
+                        quit = true;
+                    }
+                },
+                WorkerCommand::Text(text) => send_text(&mut client, binding, text, &updates),
+                WorkerCommand::Key(input) => send_key(&mut client, binding, input, &updates),
+                WorkerCommand::Paste(text) => send_paste(&mut client, binding, text, &updates),
+                WorkerCommand::Focus(focused) => {
+                    send_focus(&mut client, binding, focused, &updates)
+                }
+                WorkerCommand::Mouse(input) => send_mouse(&mut client, binding, input, &updates),
+                WorkerCommand::Resize(size) => send_resize(&mut client, binding, size, &updates),
+            },
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => quit = true,
+        }
+
+        if !quit && !awaiting_acknowledgement {
+            match request_deltas(&mut client, binding, acknowledged_revision) {
+                Ok(WorkerUpdate::Deltas {
+                    deltas,
+                    current_revision,
+                }) => {
+                    in_flight_revision = deltas
+                        .last()
+                        .map(|delta| delta.new_revision)
+                        .unwrap_or(current_revision);
+                    awaiting_acknowledgement = true;
+                    if updates
+                        .send(WorkerUpdate::Deltas {
+                            deltas,
+                            current_revision,
+                        })
+                        .is_err()
+                    {
+                        quit = true;
+                    }
+                }
+                Ok(WorkerUpdate::Snapshot(snapshot)) => {
+                    in_flight_revision = snapshot.revision;
+                    awaiting_acknowledgement = true;
+                    if updates.send(WorkerUpdate::Snapshot(snapshot)).is_err() {
+                        quit = true;
+                    }
+                }
+                Ok(WorkerUpdate::Error(error)) => {
+                    if updates.send(WorkerUpdate::Error(error)).is_err() {
+                        quit = true;
+                    }
+                }
+                Ok(WorkerUpdate::Disconnected(error)) => {
+                    let _ = updates.send(WorkerUpdate::Disconnected(error));
+                    quit = true;
+                }
+                Err(error) => {
+                    let _ = updates.send(WorkerUpdate::Disconnected(error.to_string()));
+                    quit = true;
+                }
+            }
+        }
+    }
+
+    let _ = client.request::<_, terminal_core::ReleaseControlResponse>(
+        MessageKind::ReleaseControlRequest,
+        MessageKind::ReleaseControlResponse,
+        &terminal_core::ReleaseControlRequest {
+            session_id: binding.session_id,
+            attachment_id: binding.attachment_id,
+        },
+    );
+    let _ = client.request::<_, terminal_core::DetachSessionResponse>(
+        MessageKind::DetachSessionRequest,
+        MessageKind::DetachSessionResponse,
+        &terminal_core::DetachSessionRequest {
+            session_id: binding.session_id,
+            attachment_id: binding.attachment_id,
+        },
+    );
+}
+
+fn request_snapshot(
+    client: &mut Client,
+    binding: SessionBinding,
+) -> Result<FullSnapshot, ClientError> {
+    Ok(client
+        .request::<SnapshotRequest, SnapshotResponse>(
+            MessageKind::SnapshotRequest,
+            MessageKind::SnapshotResponse,
+            &SnapshotRequest {
+                session_id: binding.session_id,
+                attachment_id: binding.attachment_id,
+            },
+        )?
+        .snapshot)
+}
+
+fn request_deltas(
+    client: &mut Client,
+    binding: SessionBinding,
+    from_revision: Revision,
+) -> Result<WorkerUpdate, ClientError> {
+    let response: DeltaSyncResponse = client.request(
+        MessageKind::RequestDeltasRequest,
+        MessageKind::RequestDeltasResponse,
+        &RequestDeltasRequest {
+            session_id: binding.session_id,
+            attachment_id: binding.attachment_id,
+            from_revision,
+        },
+    )?;
+    Ok(match response {
+        DeltaSyncResponse::Deltas {
+            deltas,
+            current_revision,
+        } => WorkerUpdate::Deltas {
+            deltas,
+            current_revision,
+        },
+        DeltaSyncResponse::SnapshotRequired { .. } => {
+            WorkerUpdate::Snapshot(request_snapshot(client, binding)?)
+        }
+    })
+}
+
+fn send_text(
+    client: &mut Client,
+    binding: SessionBinding,
+    text: String,
+    updates: &SyncSender<WorkerUpdate>,
+) {
+    let result = client.request::<TextInputRequest, terminal_core::TextInputResponse>(
+        MessageKind::TextInputRequest,
+        MessageKind::TextInputResponse,
+        &TextInputRequest {
+            session_id: binding.session_id,
+            attachment_id: binding.attachment_id,
+            text,
+        },
+    );
+    send_input_result(result.map(|_| ()), updates);
+}
+
+fn send_key(
+    client: &mut Client,
+    binding: SessionBinding,
+    input: KeyInput,
+    updates: &SyncSender<WorkerUpdate>,
+) {
+    let result = client.request::<terminal_core::KeyInputRequest, terminal_core::KeyInputResponse>(
+        MessageKind::KeyInputRequest,
+        MessageKind::KeyInputResponse,
+        &terminal_core::KeyInputRequest {
+            session_id: binding.session_id,
+            attachment_id: binding.attachment_id,
+            input,
+        },
+    );
+    send_input_result(result.map(|_| ()), updates);
+}
+
+fn send_paste(
+    client: &mut Client,
+    binding: SessionBinding,
+    text: String,
+    updates: &SyncSender<WorkerUpdate>,
+) {
+    let result = client.request::<PasteRequest, terminal_core::PasteResponse>(
+        MessageKind::PasteRequest,
+        MessageKind::PasteResponse,
+        &PasteRequest {
+            session_id: binding.session_id,
+            attachment_id: binding.attachment_id,
+            text,
+        },
+    );
+    send_input_result(result.map(|_| ()), updates);
+}
+
+fn send_focus(
+    client: &mut Client,
+    binding: SessionBinding,
+    focused: bool,
+    updates: &SyncSender<WorkerUpdate>,
+) {
+    let result = client.request::<FocusChangedRequest, terminal_core::FocusChangedResponse>(
+        MessageKind::FocusChangedRequest,
+        MessageKind::FocusChangedResponse,
+        &FocusChangedRequest {
+            session_id: binding.session_id,
+            attachment_id: binding.attachment_id,
+            focused,
+        },
+    );
+    send_input_result(result.map(|_| ()), updates);
+}
+
+fn send_mouse(
+    client: &mut Client,
+    binding: SessionBinding,
+    input: MouseInput,
+    updates: &SyncSender<WorkerUpdate>,
+) {
+    let result = client.request::<MouseInputRequest, terminal_core::MouseInputResponse>(
+        MessageKind::MouseInputRequest,
+        MessageKind::MouseInputResponse,
+        &MouseInputRequest {
+            session_id: binding.session_id,
+            attachment_id: binding.attachment_id,
+            input,
+        },
+    );
+    send_input_result(result.map(|_| ()), updates);
+}
+
+fn send_resize(
+    client: &mut Client,
+    binding: SessionBinding,
+    size: GridSize,
+    updates: &SyncSender<WorkerUpdate>,
+) {
+    let result = client.request::<terminal_core::ResizeRequest, terminal_core::ResizeResponse>(
+        MessageKind::ResizeRequest,
+        MessageKind::ResizeResponse,
+        &terminal_core::ResizeRequest {
+            session_id: binding.session_id,
+            attachment_id: binding.attachment_id,
+            size,
+        },
+    );
+    send_input_result(result.map(|_| ()), updates);
+}
+
+fn send_input_result(result: Result<(), ClientError>, updates: &SyncSender<WorkerUpdate>) {
+    if let Err(error) = result {
+        let _ = updates.send(WorkerUpdate::Error(format!(
+            "daemon input request failed: {error}"
+        )));
+    }
+}
+
+fn default_socket_path() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("termstead")
+        .join("daemon.sock")
+}
+
+fn connection_error(socket: &Path, error: ClientError) -> String {
+    format!(
+        "cannot connect to terminald at {}: {error}. Start terminald first or pass --socket PATH",
+        socket.display()
+    )
+}
+
+struct ImeState {
+    text: String,
+    marked_range: Option<Range<usize>>,
+    selected_range: Range<usize>,
+}
+
+impl Default for ImeState {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            marked_range: None,
+            selected_range: 0..0,
+        }
+    }
+}
+
+struct TermsteadView {
+    model: TerminalModel,
+    renderer: TerminalRenderer,
+    worker: WorkerHandle,
+    focus: FocusHandle,
+    ime: ImeState,
+    locks: KeyModifierSample,
+    buttons_down: MouseButtons,
+    last_bounds: Option<Bounds<gpui::Pixels>>,
+    pending_resize: Option<(GridSize, Instant)>,
+    last_resize: Option<GridSize>,
+    last_blink: Instant,
+    started: Instant,
+    startup_reported: bool,
+    status: Option<String>,
+    _subscriptions: Vec<Subscription>,
+    recent_paint_stats: VecDeque<PaintStats>,
+}
+
+impl TermsteadView {
+    fn new(
+        snapshot: FullSnapshot,
+        worker: WorkerHandle,
+        args: &AppArgs,
+        started: Instant,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Self, String> {
+        let model = TerminalModel::from_snapshot(snapshot).map_err(|error| error.to_string())?;
+        let focus = cx.focus_handle();
+        let mut view = Self {
+            model,
+            renderer: TerminalRenderer::new(TerminalRenderConfig {
+                font_family: args.font.clone(),
+                font_size: args.font_size,
+                ..Default::default()
+            }),
+            worker,
+            focus,
+            ime: ImeState::default(),
+            locks: KeyModifierSample::default(),
+            buttons_down: MouseButtons::empty(),
+            last_bounds: None,
+            pending_resize: None,
+            last_resize: None,
+            last_blink: Instant::now(),
+            started,
+            startup_reported: false,
+            status: None,
+            _subscriptions: Vec::new(),
+            recent_paint_stats: VecDeque::with_capacity(16),
+        };
+        let focus_in = cx.on_focus_in(&view.focus, window, |this, _window, _cx| {
+            this.worker.try_send(WorkerCommand::Focus(true));
+        });
+        let blur = cx.on_blur(&view.focus, window, |this, _window, _cx| {
+            this.worker.try_send(WorkerCommand::Focus(false));
+        });
+        view._subscriptions.extend([focus_in, blur]);
+        view.focus.focus(window);
+        view.worker
+            .try_send(WorkerCommand::Acknowledge(view.model.revision()));
+        Ok(view)
+    }
+
+    fn pump(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        for update in self.worker.drain() {
+            match update {
+                WorkerUpdate::Snapshot(snapshot) => match self.model.replace_snapshot(snapshot) {
+                    Ok(()) => {
+                        changed = true;
+                        self.status = None;
+                    }
+                    Err(error) => {
+                        self.status = Some(format!("invalid recovery snapshot: {error}"));
+                    }
+                },
+                WorkerUpdate::Deltas {
+                    deltas,
+                    current_revision,
+                } => {
+                    let had_deltas = !deltas.is_empty();
+                    let mut applied = true;
+                    for delta in deltas {
+                        let apply_started = Instant::now();
+                        match self.model.apply_delta(delta) {
+                            Ok(report) => {
+                                changed = true;
+                                eprintln!(
+                                    "TERMSTEAD_DELTA base={} new={} rows_changed={} cells_changed={} cursor_changed={} size_changed={} model_apply_us={}",
+                                    report.old_revision.0,
+                                    report.new_revision.0,
+                                    report.rows_changed,
+                                    report.cells_changed,
+                                    report.cursor_changed,
+                                    report.size_changed,
+                                    apply_started.elapsed().as_micros()
+                                );
+                            }
+                            Err(error) => {
+                                self.status =
+                                    Some(format!("delta chain requires snapshot: {error}"));
+                                self.worker.try_send(WorkerCommand::RequestSnapshot);
+                                applied = false;
+                                break;
+                            }
+                        }
+                    }
+                    if applied {
+                        let revision = if had_deltas {
+                            self.model.revision()
+                        } else {
+                            current_revision
+                        };
+                        self.worker.try_send(WorkerCommand::Acknowledge(revision));
+                    }
+                }
+                WorkerUpdate::Error(error) => {
+                    self.status = Some(error.clone());
+                    eprintln!("termstead: {error}");
+                    changed = true;
+                }
+                WorkerUpdate::Disconnected(error) => {
+                    self.status = Some(format!("terminald disconnected: {error}"));
+                    eprintln!("termstead: terminald disconnected: {error}");
+                    changed = true;
+                }
+            }
+        }
+        if self.model.cursor().blinking && self.last_blink.elapsed() >= CURSOR_BLINK_INTERVAL {
+            self.renderer.toggle_cursor_phase();
+            self.last_blink = Instant::now();
+            changed = true;
+        }
+        self.flush_resize();
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn note_resize(&mut self, bounds: Bounds<gpui::Pixels>, window: &Window) {
+        let Some((cell_width, cell_height, _)) = self.renderer.metrics() else {
+            return;
+        };
+        let desired = grid_size_for_viewport(
+            f32::from(bounds.size.width),
+            f32::from(bounds.size.height),
+            cell_width,
+            cell_height,
+            window.scale_factor(),
+        );
+        let already_pending = self
+            .pending_resize
+            .is_some_and(|(pending, _)| pending == desired);
+        if self.last_resize == Some(desired) || already_pending {
+            return;
+        }
+        self.pending_resize = Some((desired, Instant::now() + RESIZE_DEBOUNCE));
+    }
+
+    fn flush_resize(&mut self) {
+        let Some((size, due)) = self.pending_resize else {
+            return;
+        };
+        if Instant::now() < due {
+            return;
+        }
+        self.pending_resize = None;
+        if self.last_resize != Some(size) && self.worker.try_send(WorkerCommand::Resize(size)) {
+            self.last_resize = Some(size);
+            eprintln!(
+                "TERMSTEAD_RESIZE columns={} rows={} cell_px={}x{}",
+                size.columns, size.rows, size.cell_width_px, size.cell_height_px
+            );
+        }
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if is_clipboard_shortcut(event) {
+            if event.keystroke.key.eq_ignore_ascii_case("c") {
+                self.copy_test_clipboard(cx);
+            } else {
+                self.paste_clipboard(cx);
+            }
+            return;
+        }
+        // On Linux GPUI forwards the first unmodified/shifted key character to
+        // the registered InputHandler. Let that path commit ordinary text
+        // exactly once; semantic KeyInput remains authoritative for modified
+        // and named keys and for release/repeat information.
+        let modifiers = event.keystroke.modifiers;
+        let ordinary_text = event.keystroke.key_char.is_some()
+            && !modifiers.control
+            && !modifiers.alt
+            && !modifiers.platform
+            && !modifiers.function;
+        if ordinary_text && !event.is_held {
+            return;
+        }
+        let event_type = if event.is_held {
+            terminal_core::KeyEventType::Repeat
+        } else {
+            terminal_core::KeyEventType::Press
+        };
+        let input = self.semantic_key(
+            &event.keystroke.key,
+            event.keystroke.key_char.as_deref(),
+            event_type,
+            modifiers,
+        );
+        self.worker.try_send(WorkerCommand::Key(input));
+        if ordinary_text {
+            // GPUI's Linux platform would otherwise also commit key_char for
+            // a held key after this listener returns, duplicating the semantic
+            // repeat sent above.
+            cx.stop_propagation();
+        }
+    }
+
+    fn on_key_up(&mut self, event: &KeyUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
+        let input = self.semantic_key(
+            &event.keystroke.key,
+            event.keystroke.key_char.as_deref(),
+            terminal_core::KeyEventType::Release,
+            event.keystroke.modifiers,
+        );
+        self.worker.try_send(WorkerCommand::Key(input));
+    }
+
+    fn on_modifiers_changed(
+        &mut self,
+        event: &ModifiersChangedEvent,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        self.locks.caps_lock = event.capslock.on;
+    }
+
+    fn semantic_key(
+        &self,
+        key: &str,
+        key_char: Option<&str>,
+        event_type: terminal_core::KeyEventType,
+        modifiers: gpui::Modifiers,
+    ) -> KeyInput {
+        key_input_from_sample(&KeyEventSample {
+            key: key.to_owned(),
+            key_char: key_char.map(str::to_owned),
+            modifiers: KeyModifierSample {
+                shift: modifiers.shift,
+                alt: modifiers.alt,
+                control: modifiers.control,
+                super_key: modifiers.platform,
+                caps_lock: self.locks.caps_lock,
+                num_lock: self.locks.num_lock,
+            },
+            event_type,
+        })
+    }
+
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        let Some(button) = core_mouse_button(event.button) else {
+            return;
+        };
+        self.set_button(event.button, true);
+        self.send_mouse(
+            event.position,
+            event.modifiers,
+            MouseEventKind::Press,
+            Some(button),
+        );
+    }
+
+    fn on_mouse_up(&mut self, event: &MouseUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
+        let Some(button) = core_mouse_button(event.button) else {
+            return;
+        };
+        self.set_button(event.button, false);
+        self.send_mouse(
+            event.position,
+            event.modifiers,
+            MouseEventKind::Release,
+            Some(button),
+        );
+    }
+
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        self.send_mouse(event.position, event.modifiers, MouseEventKind::Move, None);
+    }
+
+    fn on_scroll(
+        &mut self,
+        event: &ScrollWheelEvent,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        let y = match event.delta {
+            ScrollDelta::Pixels(delta) => f32::from(delta.y),
+            ScrollDelta::Lines(delta) => delta.y,
+        };
+        if y == 0.0 {
+            return;
+        }
+        self.send_mouse(
+            event.position,
+            event.modifiers,
+            if y.is_sign_negative() {
+                MouseEventKind::WheelUp
+            } else {
+                MouseEventKind::WheelDown
+            },
+            None,
+        );
+    }
+
+    fn set_button(&mut self, button: GpuiMouseButton, pressed: bool) {
+        let bit = match button {
+            GpuiMouseButton::Left => Some(MouseButtons::LEFT),
+            GpuiMouseButton::Middle => Some(MouseButtons::MIDDLE),
+            GpuiMouseButton::Right => Some(MouseButtons::RIGHT),
+            GpuiMouseButton::Navigate(_) => None,
+        };
+        if let Some(bit) = bit {
+            if pressed {
+                self.buttons_down |= bit;
+            } else {
+                self.buttons_down.bits &= !bit.bits;
+            }
+        }
+    }
+
+    fn send_mouse(
+        &mut self,
+        position: Point<gpui::Pixels>,
+        modifiers: gpui::Modifiers,
+        kind: MouseEventKind,
+        button: Option<MouseButton>,
+    ) {
+        let Some(bounds) = self.last_bounds else {
+            return;
+        };
+        let Some((cell_width, cell_height, _)) = self.renderer.metrics() else {
+            return;
+        };
+        let geometry = GridGeometry::new(self.model.size(), cell_width, cell_height);
+        let relative = termstead_terminal_render::PixelPoint {
+            x: f32::from(position.x - bounds.origin.x),
+            y: f32::from(position.y - bounds.origin.y),
+        };
+        let Some(cell) = geometry.cell_for_point(relative) else {
+            return;
+        };
+        let semantic_modifiers = KeyModifierSample {
+            shift: modifiers.shift,
+            alt: modifiers.alt,
+            control: modifiers.control,
+            super_key: modifiers.platform,
+            caps_lock: self.locks.caps_lock,
+            num_lock: self.locks.num_lock,
+        };
+        self.worker.try_send(WorkerCommand::Mouse(MouseInput {
+            kind,
+            button,
+            buttons_down: self.buttons_down,
+            column: cell.column,
+            row: cell.row,
+            modifiers: key_modifiers(semantic_modifiers),
+        }));
+    }
+
+    fn clipboard_test(&mut self, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+            CLIPBOARD_TEST_TEXT.to_owned(),
+        ));
+
+        if gpui::guess_compositor() == "Wayland" {
+            // GPUI 0.2.2 implements Wayland reads by synchronously draining a
+            // pipe serviced by the same event loop. A read from an unresolved
+            // external offer can therefore block the GPUI event thread. Keep
+            // the viability probe bounded and exercise the authoritative paste
+            // path with its known test payload; the real read remains an
+            // explicit follow-up for a newer/asynchronous GPUI clipboard API.
+            eprintln!(
+                "TERMSTEAD_CLIPBOARD_TEST wrote={CLIPBOARD_TEST_TEXT:?} read_back=NOT_ATTEMPTED_WAYLAND_GPUI_0_2_2 primary_selection=SUPPORTED_API_NOT_TESTED paste_path=KNOWN_TEST_TEXT"
+            );
+            self.worker
+                .try_send(WorkerCommand::Paste(CLIPBOARD_TEST_TEXT.to_owned()));
+            return;
+        }
+
+        let read_back = cx.read_from_clipboard().and_then(|item| item.text());
+        eprintln!(
+            "TERMSTEAD_CLIPBOARD_TEST wrote={CLIPBOARD_TEST_TEXT:?} read_back={read_back:?} primary_selection=SUPPORTED_API_NOT_TESTED"
+        );
+        if let Some(text) = read_back {
+            self.worker.try_send(WorkerCommand::Paste(text));
+        }
+    }
+
+    fn copy_test_clipboard(&self, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+            CLIPBOARD_TEST_TEXT.to_owned(),
+        ));
+        eprintln!("TERMSTEAD_CLIPBOARD copy_action=WRITE text={CLIPBOARD_TEST_TEXT:?}");
+    }
+
+    fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
+        if gpui::guess_compositor() == "Wayland" {
+            let message =
+                "clipboard read is deferred: GPUI 0.2.2 Wayland API is synchronous and may block";
+            self.status = Some(message.to_owned());
+            eprintln!("TERMSTEAD_CLIPBOARD paste_action=UNAVAILABLE reason={message}");
+            return;
+        }
+
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            self.status = Some("clipboard has no text".to_owned());
+            eprintln!("TERMSTEAD_CLIPBOARD paste_action=NO_TEXT");
+            return;
+        };
+        eprintln!(
+            "TERMSTEAD_CLIPBOARD paste_action=PasteRequest bytes={}",
+            text.len()
+        );
+        self.worker.try_send(WorkerCommand::Paste(text));
+    }
+}
+
+impl Render for TermsteadView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        if !self.startup_reported {
+            self.startup_reported = true;
+            eprintln!(
+                "TERMSTEAD_STARTUP_MS={:.3} session={} revision={}",
+                self.started.elapsed().as_secs_f64() * 1000.0,
+                self.model.session_id(),
+                self.model.revision().0
+            );
+        }
+        let title = if self.model.title().is_empty() {
+            "Termstead"
+        } else {
+            self.model.title()
+        };
+        window.set_window_title(title);
+        let entity = cx.entity();
+        let terminal = canvas(
+            |_bounds, _window, _cx| (),
+            move |bounds, (), window, cx| {
+                entity.update(cx, |view, cx| {
+                    view.last_bounds = Some(bounds);
+                    let stats = view.renderer.paint(bounds, &mut view.model, window, &mut *cx);
+                    view.recent_paint_stats.push_back(stats);
+                    while view.recent_paint_stats.len() > 16 {
+                        view.recent_paint_stats.pop_front();
+                    }
+                    if stats.rows_rebuilt > 0 {
+                        eprintln!(
+                            "TERMSTEAD_PAINT rows_rebuilt={} shaped_runs={} fallback_runs={} emoji_glyphs={} painted_cells={} row_prepare_us={} paint_us={}",
+                            stats.rows_rebuilt,
+                            stats.shaped_runs,
+                            stats.fallback_runs,
+                            stats.emoji_glyphs,
+                            stats.painted_cells,
+                            stats.row_prepare_duration.as_micros(),
+                            stats.paint_duration.as_micros()
+                        );
+                    } else if stats.cursor_painted {
+                        eprintln!(
+                            "TERMSTEAD_PAINT rows_rebuilt=0 shaped_runs=0 fallback_runs=0 emoji_glyphs=0 painted_cells={} row_prepare_us=0 paint_us={} cursor_only=true",
+                            stats.painted_cells,
+                            stats.paint_duration.as_micros()
+                        );
+                    }
+                    view.note_resize(bounds, window);
+                    window.handle_input(
+                        &view.focus,
+                        ElementInputHandler::new(bounds, entity.clone()),
+                        &*cx,
+                    );
+                });
+            },
+        );
+        div()
+            .size_full()
+            .bg(rgb(0x0f141a))
+            .text_size(px(14.0))
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_key_up(cx.listener(Self::on_key_up))
+            .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
+            .on_any_mouse_down(cx.listener(Self::on_mouse_down))
+            .capture_any_mouse_up(cx.listener(Self::on_mouse_up))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_scroll_wheel(cx.listener(Self::on_scroll))
+            .child(terminal.size_full())
+    }
+}
+
+impl gpui::EntityInputHandler for TermsteadView {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let start = utf16_to_byte(&self.ime.text, range.start)?;
+        let end = utf16_to_byte(&self.ime.text, range.end)?;
+        *adjusted_range = Some(range);
+        Some(self.ime.text[start..end].to_owned())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: self.ime.selected_range.clone(),
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        self.ime.marked_range.clone()
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+        self.ime.marked_range = None;
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        if !text.is_empty() {
+            self.worker.try_send(WorkerCommand::Text(text.to_owned()));
+        }
+        self.ime.text.clear();
+        self.ime.marked_range = None;
+        self.ime.selected_range = 0..0;
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        self.ime.text = new_text.to_owned();
+        self.ime.marked_range = (!new_text.is_empty()).then_some(0..utf16_len(new_text));
+        self.ime.selected_range = new_selected_range.unwrap_or_else(|| {
+            let end = utf16_len(new_text);
+            end..end
+        });
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: Bounds<gpui::Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<gpui::Pixels>> {
+        let (cell_width, cell_height, _) = self.renderer.metrics()?;
+        let geometry = GridGeometry::new(self.model.size(), cell_width, cell_height);
+        cursor_rect(self.model.cursor().clone(), geometry, element_bounds)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<gpui::Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+/// Run the app after the synchronous worker handshake. Socket reads never run
+/// on the GPUI event thread after the window is created.
+fn run_with_args(args: AppArgs) -> Result<(), String> {
+    let started = Instant::now();
+    let (worker, snapshot) = WorkerHandle::start(&args)?;
+    TerminalModel::from_snapshot(snapshot.clone()).map_err(|error| error.to_string())?;
+    let exit_after = args.exit_after_ms.map(Duration::from_millis);
+    Application::new().run(move |cx: &mut App| {
+        let window_args = args.clone();
+        let window_worker = worker.clone();
+        let window_snapshot = snapshot.clone();
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(960.0), px(480.0)),
+                    cx,
+                ))),
+                ..Default::default()
+            },
+            move |window, cx| {
+                window.set_app_id("com.termstead.Termstead");
+                let entity = cx.new(|cx| {
+                    TermsteadView::new(
+                        window_snapshot,
+                        window_worker,
+                        &window_args,
+                        started,
+                        window,
+                        cx,
+                    )
+                    .expect("validated initial terminal snapshot")
+                });
+                if window_args.clipboard_test {
+                    eprintln!("TERMSTEAD_CLIPBOARD_TEST scheduled");
+                    let clipboard_entity = entity.clone();
+                    window
+                        .spawn(cx, async move |cx| {
+                            // Let the window acquire focus and publish its clipboard
+                            // source before running the bounded probe.
+                            Timer::after(Duration::from_millis(150)).await;
+                            let _ = cx.update(|_, cx| {
+                                clipboard_entity.update(cx, |view, cx| view.clipboard_test(cx))
+                            });
+                        })
+                        .detach();
+                }
+                let pump_entity = entity.clone();
+                window
+                    .spawn(cx, async move |cx| {
+                        loop {
+                            Timer::after(UI_PUMP_INTERVAL).await;
+                            if cx
+                                .update(|_, cx| pump_entity.update(cx, |view, cx| view.pump(cx)))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
+                if let Some(exit_after) = exit_after {
+                    window
+                        .spawn(cx, async move |cx| {
+                            Timer::after(exit_after).await;
+                            let _ = cx.update(|_, cx| cx.quit());
+                        })
+                        .detach();
+                }
+                entity
+            },
+        )
+        .expect("open Termstead window");
+        cx.activate(true);
+    });
+    Ok(())
+}
+
+fn is_clipboard_shortcut(event: &KeyDownEvent) -> bool {
+    event.keystroke.modifiers.control
+        && event.keystroke.modifiers.shift
+        && (event.keystroke.key.eq_ignore_ascii_case("c")
+            || event.keystroke.key.eq_ignore_ascii_case("v"))
+}
+
+fn core_mouse_button(button: GpuiMouseButton) -> Option<MouseButton> {
+    match button {
+        GpuiMouseButton::Left => Some(MouseButton::Left),
+        GpuiMouseButton::Middle => Some(MouseButton::Middle),
+        GpuiMouseButton::Right => Some(MouseButton::Right),
+        GpuiMouseButton::Navigate(_) => None,
+    }
+}
+
+fn key_modifiers(sample: KeyModifierSample) -> terminal_core::KeyModifiers {
+    let mut modifiers = terminal_core::KeyModifiers::empty();
+    if sample.shift {
+        modifiers |= terminal_core::KeyModifiers::SHIFT;
+    }
+    if sample.alt {
+        modifiers |= terminal_core::KeyModifiers::ALT;
+    }
+    if sample.control {
+        modifiers |= terminal_core::KeyModifiers::CONTROL;
+    }
+    if sample.super_key {
+        modifiers |= terminal_core::KeyModifiers::SUPER;
+    }
+    if sample.caps_lock {
+        modifiers |= terminal_core::KeyModifiers::CAPS_LOCK;
+    }
+    if sample.num_lock {
+        modifiers |= terminal_core::KeyModifiers::NUM_LOCK;
+    }
+    modifiers
+}
+
+fn utf16_len(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+fn utf16_to_byte(text: &str, index: usize) -> Option<usize> {
+    if index == 0 {
+        return Some(0);
+    }
+    let mut utf16_index = 0;
+    for (byte_index, character) in text.char_indices() {
+        if utf16_index == index {
+            return Some(byte_index);
+        }
+        utf16_index += character.len_utf16();
+    }
+    (utf16_index == index).then_some(text.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf16_ranges_handle_non_bmp_composition() {
+        let text = "a😀b";
+        assert_eq!(utf16_len(text), 4);
+        assert_eq!(utf16_to_byte(text, 1), Some(1));
+        assert_eq!(utf16_to_byte(text, 3), Some(5));
+        assert_eq!(utf16_to_byte(text, 4), Some(6));
+        assert_eq!(utf16_to_byte(text, 5), None);
+    }
+
+    #[test]
+    fn connection_path_is_unambiguous() {
+        let path = PathBuf::from("/run/user/1000/termstead/daemon.sock");
+        let error = connection_error(
+            &path,
+            ClientError::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "missing")),
+        );
+        assert!(error.contains("Start terminald first"));
+        assert!(error.contains(path.to_str().unwrap()));
+    }
+
+    #[test]
+    fn mouse_and_modifier_adapters_preserve_semantic_bits() {
+        assert_eq!(
+            core_mouse_button(GpuiMouseButton::Left),
+            Some(MouseButton::Left)
+        );
+        assert_eq!(
+            core_mouse_button(GpuiMouseButton::Middle),
+            Some(MouseButton::Middle)
+        );
+        assert_eq!(
+            core_mouse_button(GpuiMouseButton::Right),
+            Some(MouseButton::Right)
+        );
+
+        let modifiers = key_modifiers(KeyModifierSample {
+            shift: true,
+            alt: true,
+            control: true,
+            super_key: true,
+            caps_lock: true,
+            num_lock: true,
+        });
+        assert!(modifiers.contains(terminal_core::KeyModifiers::SHIFT));
+        assert!(modifiers.contains(terminal_core::KeyModifiers::ALT));
+        assert!(modifiers.contains(terminal_core::KeyModifiers::CONTROL));
+        assert!(modifiers.contains(terminal_core::KeyModifiers::SUPER));
+        assert!(modifiers.contains(terminal_core::KeyModifiers::CAPS_LOCK));
+        assert!(modifiers.contains(terminal_core::KeyModifiers::NUM_LOCK));
+    }
+}
