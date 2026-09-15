@@ -148,17 +148,20 @@ full snapshot/resize   -> every visible row dirty and rebuilt
 The native Wayland release smoke produced these representative logs:
 
 ```text
-TERMSTEAD_DELTA base=2 new=3 rows_changed=1 cells_changed=40 cursor_changed=true ... model_apply_us=119
-TERMSTEAD_PAINT rows_rebuilt=1 shaped_runs=4 ... row_prepare_us=2140 paint_us=2141
+TERMSTEAD_DELTA base=1 new=2 rows_changed=1 cells_changed=40 cursor_changed=true ... model_apply_us=55
+TERMSTEAD_PAINT rows_rebuilt=1 shaped_runs=4 ... row_prepare_us=1496 paint_us=1497
+TERMSTEAD_DELTA base=2 new=3 rows_changed=29 cells_changed=3277 ... model_apply_us=163
+TERMSTEAD_PAINT rows_rebuilt=29 shaped_runs=32 ... row_prepare_us=1959 paint_us=1960
 TERMSTEAD_PAINT rows_rebuilt=0 shaped_runs=0 ... paint_us=46 cursor_only=true
 ```
 
 The longer continuous-output run repeatedly reported 23 or 28 changed rows
 and the same 23 or 28 rebuilt rows, rather than rebuilding unrelated rows.
-Model application was approximately 67--185 microseconds in that run; row
-preparation was approximately 4.2--11.4 milliseconds under the output flood.
-The initial 80x24 snapshot rebuilt 24 rows, and the authoritative resize to
-113x29 rebuilt all 29 rows. Full-frame GPU repaint remains possible because
+Model application was approximately 21--292 microseconds in that run; row
+preparation was approximately 4.2--10.4 milliseconds for scrolling rows, with
+20.6 milliseconds for the full resize rebuild. The initial 80x24 snapshot
+rebuilt 24 rows, and the authoritative resize to 113x29 rebuilt all 29 rows.
+Full-frame GPU repaint remains possible because
 the canvas paints the visible surface, but the expensive CPU text preparation
 is row-local.
 
