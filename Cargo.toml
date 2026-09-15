@@ -7,6 +7,9 @@ members = [
     "crates/terminal-daemon",
     "crates/terminal-cli",
     "tools/perf-baseline",
+    "experiments/ui-common",
+    "experiments/gpui-proof",
+    "experiments/slint-proof",
 ]
 resolver = "2"
 

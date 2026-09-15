@@ -1,0 +1,10 @@
+[package]
+name = "termstead-ui-common"
+description = "Framework-independent workload and terminal-render proof model for Termstead"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+terminal-core = { path = "../../crates/terminal-core" }
+terminal-ipc = { path = "../../crates/terminal-ipc" }
