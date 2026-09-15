@@ -271,9 +271,9 @@ The five startup samples in this final benchmark reported process-spawn to
 first-canvas-paint times of 119.509 ms median and 124.819 ms p95. The internal
 marker median was 96.778 ms. `TERMSTEAD_STARTUP_MS` is emitted after the first
 canvas paint has prepared the initial validated snapshot; it is not a
-compositor-present timestamp. A controlled cold startup measurement was not
-performed (`NOT MEASURED`), and the latest warm sample set does not establish
-the prior `<=200 ms` target as a stable gate.
+compositor-present timestamp. The warm `<=200 ms` target is `MET` for this
+sample set. A controlled cold startup measurement was not performed
+(`NOT MEASURED`), so cold-start performance remains an open acceptance gate.
 
 The idle CPU investigation used `strace -f -c` for 15 seconds and observed
 5,218 `epoll_pwait` calls and 5,220 `timerfd_settime` calls, identifying the
@@ -337,8 +337,8 @@ row-local cache behavior, semantic input boundaries, IME handler shape,
 mouse/focus/resize mapping, and Wayland/X11 window startup establish that
 GPUI 0.2.2 is viable for a minimal production terminal surface. The decision
 is not an unconditional `GO`: the GUI RSS and idle CPU targets are missed,
-warm/cold startup evidence is not a stable cold gate, Wayland clipboard reads
-are unsafe in this GPUI version, Linux fallback order is not controllable
+cold startup is `NOT MEASURED`, Wayland clipboard reads are unsafe in this
+GPUI version, and Linux fallback order is not controllable
 through the public API, the emoji sample produced zero emoji glyphs, and
 physical input, external IME, Powerline, and pixel-raster evidence remain
 incomplete.
