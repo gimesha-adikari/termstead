@@ -1,3 +1,5 @@
 /target/
 /criterion/
 /.idea/
+/experiments/**/screenshots/
+/ui-benchmark-output/
