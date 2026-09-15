@@ -186,9 +186,10 @@ termstead-gpui-proof           24259032       17746243
 termstead-slint-proof          31300656       23786678
 ```
 
-The final incremental benchmark build took 0.47 s after the dependency cache
-was populated; the final full workspace release build took 16.23 s. Build
-time and binary size are secondary criteria.
+The final benchmark build of both proof targets took 15.16 s with the
+dependency cache populated; the subsequent full-workspace release build took
+13.93 s from that warmed target. Build time and binary size are secondary
+criteria.
 
 ## Renderer/workload observations
 
