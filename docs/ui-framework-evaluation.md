@@ -1,7 +1,7 @@
 # Termstead UI framework and terminal renderer proof
 
 Status: evaluation-only. This document records the isolated proof on branch
-`ui-framework-proof`; the evaluated proof source is commit `33b9da8`. It does
+`ui-framework-proof`; the evaluated proof source is commit `6a1e081`. It does
 not select or bootstrap the production UI.
 
 ## Environment and versions
@@ -25,6 +25,11 @@ scales:          100%, 125%, 150%, 200%
 The two proof dependencies are isolated under `experiments/` and are not
 dependencies of any production Termstead crate.
 
+The shell workload is intentionally equivalent rather than widget-identical:
+GPUI uses a focusable command-palette-like surface with key-event handling,
+while Slint uses its standard `LineEdit`; both exercise command text state,
+focus, a dropdown/menu action, tabs, and the same 10,000-row logical list.
+
 GPUI:
 
 ```toml
@@ -36,8 +41,9 @@ features = ["wayland"]
 The proof also exposes an opt-in package `x11` feature. GPUI 0.2.2 still
 retains `xkbcommon-x11` in its Linux dependency graph even when the GPUI
 `x11` window feature is not selected. This host has the runtime soname but
-not the development symlink; the benchmark script uses a private link under
-ignored `target/` for the Wayland proof build. No system file is modified.
+not the development symlink; the experiment build script and benchmark use a
+private linker link under ignored `target/` for the proof build. No system
+directory, production source, or product dependency is modified.
 The GPUI Linux renderer path observed in dependency/source inspection is
 Blade.
 
@@ -129,7 +135,10 @@ zero-tick result as `below_tick_resolution` rather than as exact zero:
 The CPU and elapsed values are startup-inclusive short-process samples, not
 steady-state idle measurements. They must not be read as intrinsic frame
 latency. The requested `exit-after-ms` is a bounded proof lifetime, not a
-startup marker. Warm/cold spawn-to-first-interactive-frame p50/p95 and a true
+startup marker. The samples include framework initialization, proof
+model/list construction, terminal-proof preparation, and native window
+creation before the bounded event-loop lifetime. Warm/cold
+spawn-to-first-interactive-frame p50/p95 and a true
 keyboard-event-to-frame-completion p50/p95 are therefore `NOT MEASURED` by
 this harness.
 
@@ -143,24 +152,23 @@ environment limitation, not a framework verdict. Slint ran under Xvfb X11.
 
 The following are peak values from the final Wayland harness run. They include
 framework startup and the requested 900 ms proof window; the observed elapsed
-time ranged from about 0.92 s to 3.34 s.
+time ranged from about 0.91 s to 1.14 s.
 
 ```text
 workload          GPUI RSS/PSS KiB       Slint RSS/PSS KiB
-idle              135176 / 101097        101036 / 67731
-single-cell       135732 / 101441        100916 / 68332
-one-row           135500 / 101745        100644 / 68040
-multiple-rows     135460 / 101517        100672 / 68058
-full-screen       142300 / 108165        100852 / 68197
-scroll            142592 / 108534        100672 / 68149
-flood             142400 / 108305        100932 / 68259
-four panes        142756 / 108605        100724 / 68132
-10 hidden models  135752 / 101787        96652 / 64059
+idle              135688 / 120672        100184 / 84870
+single-cell       136188 / 121231        100240 / 85010
+one-row           136080 / 121177        100292 / 85105
+multiple-rows     136300 / 121456        100404 / 85063
+full-screen       142584 / 127658        100212 / 84900
+scroll            142528 / 127531        100704 / 85344
+flood             142688 / 127706        100412 / 85146
+four panes        142572 / 127631        100324 / 85129
+10 hidden models   80520 / 70612         96316 / 81034
 ```
 
-The same run reported startup-inclusive CPU values of 7.185%–18.338% for
-GPUI. Slint reported 14.730%–17.431% for numeric samples and one
-`below_tick_resolution` sample. These are short-process measurements, not
+The same run reported startup-inclusive CPU values of 13.955%–19.411% for
+GPUI and 16.146%–17.441% for Slint. These are short-process measurements, not
 steady-state idle CPU; the harness does not claim that the 0.5% idle target
 was measured.
 
@@ -170,25 +178,27 @@ shell RSS (1,996 KiB) gives an approximate additive product footprint of:
 
 ```text
 configuration       approximate UI + daemon + shell RSS
-GPUI idle           135176 + 5060 + 1996 = 142232 KiB (~138.9 MiB)
-Slint idle           101036 + 5060 + 1996 = 108092 KiB (~105.6 MiB)
+GPUI idle           135688 + 5060 + 1996 = 142744 KiB (~139.4 MiB)
+Slint idle           100184 + 5060 + 1996 = 107240 KiB (~104.7 MiB)
 ```
 
-Both exceed the existing future product target of 60 MiB RSS. The additive
-sum is intentionally labeled approximate; it was not captured in one
+Both observed additive sums exceed the existing future product target of 60
+MiB RSS, but this does not validate or invalidate the final whole-product
+target. The ≤60 MiB whole-product target is **NOT YET VALIDATED**. The
+additive sum is intentionally labeled approximate; it was not captured in one
 co-resident process sample.
 
 Binary sizes from the optimized build were:
 
 ```text
 binary                         file bytes     size text+data+bss
-termstead-gpui-proof           24259032       17746243
+termstead-gpui-proof           24259000       17746243
 termstead-slint-proof          31300656       23786678
 ```
 
-The final benchmark build of both proof targets took 15.16 s with the
+The final benchmark build of both proof targets took 5.43 s with the
 dependency cache populated; the subsequent full-workspace release build took
-13.93 s from that warmed target. Build time and binary size are secondary
+4.63 s from that warmed target. Build time and binary size are secondary
 criteria.
 
 ## Renderer/workload observations
@@ -240,6 +250,16 @@ revision, and detached. The smoke observed a real 80x24 snapshot with 1,920
 cells and no delta when already current. No daemon authority or IPC code was
 changed.
 
+## Input feasibility boundary
+
+The GPUI proof received `KeyDownEvent` values containing a `Keystroke` with
+logical `key`, optional typed `key_char`, modifiers, and an `is_held` flag.
+That establishes a future adapter direction, but this proof did not establish
+reliable physical key location/identity, complete press/repeat/release
+semantics, associated text, or IME preedit/commit delivery. Those fields must
+be verified against the framework/platform input path before mapping them to
+Termstead's semantic input protocol. Mouse conversion was not wired.
+
 ## UI capability review
 
 ```text
@@ -270,10 +290,25 @@ own async/font/window transitives, including Tokio in transitive GPUI/Slint
 support crates; this is confined to experiments and is not a Termstead
 production runtime decision.
 
+## Unresolved gates before production UI work
+
+The following remain explicit follow-up gates and were not passed by this
+proof:
+
+- steady-state production UI RSS/PSS;
+- font-fallback quality and color-emoji raster quality;
+- IME preedit/commit integration;
+- clipboard integration;
+- mouse semantic mapping;
+- pixel-level box-drawing and Powerline validation;
+- real production `terminal-render` integration;
+- localized `RowDelta` to GPUI invalidation behavior.
+
 ## Target classification
 
 ```text
-combined UI + daemon + one shell <= 60 MiB   MISSED for both measured sums
+combined UI + daemon + one shell <= 60 MiB   NOT YET VALIDATED;
+                                             proof sums exceed target
 idle CPU <= 0.5%                             NOT MEASURED as steady-state;
                                              short startup-inclusive sample
                                              is not an idle claim
@@ -290,8 +325,9 @@ terminal correctness                         geometry/corpus proof passes;
 
 ## Recommendation
 
-**SELECT GPUI** for the next renderer/UI design review, without starting the
-production UI in this branch.
+**SELECT GPUI** for the next Termstead production renderer/UI viability stage,
+without starting the production UI in this branch. This is a qualified
+selection for the next stage, not an irreversible architectural commitment.
 
 The reason is terminal-first rather than shell-widget convenience: GPUI
 provided a direct, framework-owned canvas path with clipping, quads, text
