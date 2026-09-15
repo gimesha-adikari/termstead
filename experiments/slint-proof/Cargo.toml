@@ -1,0 +1,28 @@
+[package]
+name = "termstead-slint-proof"
+description = "Isolated Slint technology proof for Termstead"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.92"
+
+[features]
+default = []
+x11 = ["slint/backend-winit-x11"]
+
+[dependencies]
+clap.workspace = true
+# GPUI enables the shared fontconfig crate's dlopen feature in a workspace
+# build. Select the matching fontique mode for Slint as well so Cargo does not
+# combine incompatible direct-link and dlopen configurations.
+fontique = { version = "=0.10.0", features = ["fontconfig-dlopen"] }
+# The default proof targets the current Wayland session. X11 is opt-in at the
+# Slint backend-selector level; winit may still retain common X11 linkage in
+# the Linux dependency graph.
+slint = { version = "=1.17.1", default-features = false, features = ["backend-winit-wayland", "renderer-femtovg", "accessibility", "compat-1-2"] }
+terminal-core = { path = "../../crates/terminal-core" }
+terminal-ipc = { path = "../../crates/terminal-ipc" }
+termstead-ui-common = { path = "../ui-common" }
+
+[[bin]]
+name = "termstead-slint-proof"
+path = "src/main.rs"
