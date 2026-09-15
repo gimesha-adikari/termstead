@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SendError, SyncSender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SendError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -100,12 +100,12 @@ enum WorkerUpdate {
 ///
 /// Required commands apply bounded backpressure so terminal input and
 /// revision acknowledgements are not silently discarded. High-rate mouse
-/// movement is the one intentionally coalesced path.
+/// movement is the one intentionally droppable path, and stays in the same
+/// queue so it cannot overtake an ordered press or release.
 #[derive(Clone)]
 struct WorkerHandle {
     commands: SyncSender<WorkerCommand>,
     updates: Arc<Mutex<Receiver<WorkerUpdate>>>,
-    pending_mouse_move: Arc<Mutex<Option<MouseInput>>>,
 }
 
 impl WorkerHandle {
@@ -113,8 +113,6 @@ impl WorkerHandle {
         let (command_sender, command_receiver) = mpsc::sync_channel(128);
         let (update_sender, update_receiver) = mpsc::sync_channel(32);
         let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
-        let pending_mouse_move = Arc::new(Mutex::new(None));
-        let worker_pending_mouse_move = pending_mouse_move.clone();
         let worker_args = args.clone();
         thread::Builder::new()
             .name("termstead-ipc-client".to_owned())
@@ -127,7 +125,6 @@ impl WorkerHandle {
                         snapshot.revision,
                         command_receiver,
                         update_sender,
-                        worker_pending_mouse_move,
                     );
                 }
                 Err(error) => {
@@ -143,7 +140,6 @@ impl WorkerHandle {
             Self {
                 commands: command_sender,
                 updates: Arc::new(Mutex::new(update_receiver)),
-                pending_mouse_move,
             },
             snapshot,
         ))
@@ -152,14 +148,23 @@ impl WorkerHandle {
     fn send(&self, command: WorkerCommand) -> bool {
         if let WorkerCommand::Mouse(input) = &command {
             if input.kind == MouseEventKind::Move {
-                let Ok(mut pending) = self.pending_mouse_move.lock() else {
-                    eprintln!(
-                        "TERMSTEAD_IPC_COMMAND_DROPPED kind=mouse_move reason=pending_slot_poisoned"
-                    );
-                    return false;
+                return match self.commands.try_send(command) {
+                    Ok(()) => true,
+                    Err(TrySendError::Full(command)) => {
+                        eprintln!(
+                            "TERMSTEAD_IPC_COMMAND_DROPPED kind={} reason=command_queue_full",
+                            worker_command_name(&command)
+                        );
+                        false
+                    }
+                    Err(TrySendError::Disconnected(command)) => {
+                        eprintln!(
+                            "TERMSTEAD_IPC_COMMAND_DROPPED kind={} reason=worker_disconnected",
+                            worker_command_name(&command)
+                        );
+                        false
+                    }
                 };
-                *pending = Some(input.clone());
-                return true;
             }
         }
 
@@ -299,16 +304,12 @@ fn worker_loop(
     initial_revision: Revision,
     commands: Receiver<WorkerCommand>,
     updates: SyncSender<WorkerUpdate>,
-    pending_mouse_move: Arc<Mutex<Option<MouseInput>>>,
 ) {
     let mut acknowledged_revision = initial_revision;
     let mut in_flight_revision = initial_revision;
     let mut awaiting_acknowledgement = false;
     let mut quit = false;
     while !quit {
-        if let Some(input) = take_pending_mouse_move(&pending_mouse_move) {
-            send_mouse(&mut client, binding, input, &updates);
-        }
         let timeout = if awaiting_acknowledgement {
             IPC_IDLE_POLL_INTERVAL
         } else {
@@ -409,10 +410,6 @@ fn worker_loop(
             attachment_id: binding.attachment_id,
         },
     );
-}
-
-fn take_pending_mouse_move(pending: &Mutex<Option<MouseInput>>) -> Option<MouseInput> {
-    pending.lock().ok()?.take()
 }
 
 fn worker_command_name(command: &WorkerCommand) -> &'static str {
@@ -1451,13 +1448,11 @@ mod tests {
     }
 
     #[test]
-    fn mouse_moves_coalesce_without_using_required_command_capacity() {
+    fn mouse_moves_drop_without_reordering_when_command_queue_is_full() {
         let (commands, _receiver) = mpsc::sync_channel(1);
-        let pending = Arc::new(Mutex::new(None));
         let handle = WorkerHandle {
             commands,
             updates: Arc::new(Mutex::new(mpsc::channel().1)),
-            pending_mouse_move: pending.clone(),
         };
         let first = MouseInput {
             kind: MouseEventKind::Move,
@@ -1474,11 +1469,6 @@ mod tests {
         };
 
         assert!(handle.send(WorkerCommand::Mouse(first)));
-        assert!(handle.send(WorkerCommand::Mouse(second.clone())));
-        assert_eq!(take_pending_mouse_move(&pending), Some(second));
-        assert!(matches!(
-            handle.commands.try_send(WorkerCommand::RequestSnapshot),
-            Ok(())
-        ));
+        assert!(!handle.send(WorkerCommand::Mouse(second)));
     }
 }
