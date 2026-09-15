@@ -939,13 +939,16 @@ impl TermsteadView {
         let Some(button) = core_mouse_button(event.button) else {
             return;
         };
+        let buttons_before = self.buttons_down;
         self.set_button(event.button, true);
-        self.send_mouse(
+        if !self.send_mouse(
             event.position,
             event.modifiers,
             MouseEventKind::Press,
             Some(button),
-        );
+        ) {
+            self.buttons_down = buttons_before;
+        }
     }
 
     fn on_mouse_up(&mut self, event: &MouseUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
@@ -1017,12 +1020,12 @@ impl TermsteadView {
         modifiers: gpui::Modifiers,
         kind: MouseEventKind,
         button: Option<MouseButton>,
-    ) {
+    ) -> bool {
         let Some(bounds) = self.last_bounds else {
-            return;
+            return false;
         };
         let Some((cell_width, cell_height, _)) = self.renderer.metrics() else {
-            return;
+            return false;
         };
         let geometry = GridGeometry::new(self.model.size(), cell_width, cell_height);
         let relative = termstead_terminal_render::PixelPoint {
@@ -1030,7 +1033,7 @@ impl TermsteadView {
             y: f32::from(position.y - bounds.origin.y),
         };
         let Some(cell) = geometry.cell_for_point(relative) else {
-            return;
+            return false;
         };
         let semantic_modifiers = KeyModifierSample {
             shift: modifiers.shift,
@@ -1047,7 +1050,7 @@ impl TermsteadView {
             column: cell.column,
             row: cell.row,
             modifiers: key_modifiers(semantic_modifiers),
-        }));
+        }))
     }
 
     fn clipboard_test(&mut self, cx: &mut Context<Self>) {
