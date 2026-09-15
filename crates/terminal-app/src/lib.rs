@@ -1507,4 +1507,31 @@ mod tests {
         assert!(handle.send(WorkerCommand::Mouse(first)));
         assert!(!handle.send(WorkerCommand::Mouse(second)));
     }
+
+    #[test]
+    fn worker_shutdown_drops_updates_and_joins_thread() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (commands, receiver) = mpsc::sync_channel(1);
+        let (updates, update_receiver) = mpsc::sync_channel(1);
+        let joined = Arc::new(AtomicBool::new(false));
+        let thread_joined = joined.clone();
+        let join_handle = thread::spawn(move || {
+            assert!(matches!(receiver.recv(), Ok(WorkerCommand::Shutdown)));
+            assert!(
+                updates
+                    .send(WorkerUpdate::Error("shutdown".to_owned()))
+                    .is_err()
+            );
+            thread_joined.store(true, Ordering::Release);
+        });
+        let handle = WorkerHandle {
+            commands,
+            updates: Arc::new(Mutex::new(Some(update_receiver))),
+            join_handle: Arc::new(Mutex::new(Some(join_handle))),
+        };
+
+        handle.shutdown();
+        assert!(joined.load(Ordering::Acquire));
+    }
 }
