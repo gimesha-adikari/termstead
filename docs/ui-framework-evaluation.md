@@ -1,7 +1,7 @@
 # Termstead UI framework and terminal renderer proof
 
 Status: evaluation-only. This document records the isolated proof on branch
-`ui-framework-proof`; the evaluated proof source is commit `8f74bf9`. It does
+`ui-framework-proof`; the evaluated proof source is commit `33b9da8`. It does
 not select or bootstrap the production UI.
 
 ## Environment and versions
@@ -143,25 +143,26 @@ environment limitation, not a framework verdict. Slint ran under Xvfb X11.
 
 The following are peak values from the final Wayland harness run. They include
 framework startup and the requested 900 ms proof window; the observed elapsed
-time ranged from about 0.91 s to 1.10 s.
+time ranged from about 0.92 s to 3.34 s.
 
 ```text
 workload          GPUI RSS/PSS KiB       Slint RSS/PSS KiB
-idle              135316 / 119907        99612 / 83234
-single-cell       135576 / 120142        100256 / 83749
-one-row           135020 / 119634        100604 / 83968
-multiple-rows     135376 / 119925        100284 / 83756
-full-screen       142076 / 126559        100164 / 83628
-scroll            141984 / 126550        100280 / 83704
-flood             141952 / 126500        100620 / 83961
-four panes        141436 / 126103        100248 / 83826
-10 hidden models  135464 / 119994        95812 / 79332
+idle              135176 / 101097        101036 / 67731
+single-cell       135732 / 101441        100916 / 68332
+one-row           135500 / 101745        100644 / 68040
+multiple-rows     135460 / 101517        100672 / 68058
+full-screen       142300 / 108165        100852 / 68197
+scroll            142592 / 108534        100672 / 68149
+flood             142400 / 108305        100932 / 68259
+four panes        142756 / 108605        100724 / 68132
+10 hidden models  135752 / 101787        96652 / 64059
 ```
 
-The same run reported startup-inclusive CPU values of 15.169%–18.503% for
-GPUI and 15.081%–17.119% for Slint. These are short-process measurements,
-not steady-state idle CPU; the harness does not claim that the 0.5% idle
-target was measured.
+The same run reported startup-inclusive CPU values of 7.185%–18.338% for
+GPUI. Slint reported 14.730%–17.431% for numeric samples and one
+`below_tick_resolution` sample. These are short-process measurements, not
+steady-state idle CPU; the harness does not claim that the 0.5% idle target
+was measured.
 
 These measurements are not a replacement for a co-resident product process
 measurement. Adding the Phase 1C one-session daemon RSS (5,060 KiB) and direct
@@ -169,8 +170,8 @@ shell RSS (1,996 KiB) gives an approximate additive product footprint of:
 
 ```text
 configuration       approximate UI + daemon + shell RSS
-GPUI idle           135316 + 5060 + 1996 = 142372 KiB (~139.0 MiB)
-Slint idle           99612 + 5060 + 1996 = 106668 KiB (~104.2 MiB)
+GPUI idle           135176 + 5060 + 1996 = 142232 KiB (~138.9 MiB)
+Slint idle           101036 + 5060 + 1996 = 108092 KiB (~105.6 MiB)
 ```
 
 Both exceed the existing future product target of 60 MiB RSS. The additive
