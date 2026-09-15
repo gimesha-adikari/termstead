@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SendError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use clap::Parser;
@@ -36,6 +36,7 @@ use termstead_terminal_render::{
 const UI_ACTIVE_PUMP_INTERVAL: Duration = Duration::from_millis(33);
 const UI_IDLE_PUMP_INTERVAL: Duration = Duration::from_millis(250);
 const IPC_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const IPC_IO_TIMEOUT: Duration = Duration::from_millis(500);
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(60);
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
 const CLIPBOARD_TEST_TEXT: &str = "termstead clipboard viability";
@@ -83,6 +84,7 @@ enum WorkerCommand {
     Focus(bool),
     Mouse(MouseInput),
     Resize(GridSize),
+    Shutdown,
 }
 
 #[derive(Clone, Debug)]
@@ -105,7 +107,8 @@ enum WorkerUpdate {
 #[derive(Clone)]
 struct WorkerHandle {
     commands: SyncSender<WorkerCommand>,
-    updates: Arc<Mutex<Receiver<WorkerUpdate>>>,
+    updates: Arc<Mutex<Option<Receiver<WorkerUpdate>>>>,
+    join_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
 impl WorkerHandle {
@@ -114,7 +117,7 @@ impl WorkerHandle {
         let (update_sender, update_receiver) = mpsc::sync_channel(32);
         let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
         let worker_args = args.clone();
-        thread::Builder::new()
+        let join_handle = thread::Builder::new()
             .name("termstead-ipc-client".to_owned())
             .spawn(move || match connect_session(&worker_args) {
                 Ok((client, binding, snapshot)) => {
@@ -133,13 +136,22 @@ impl WorkerHandle {
             })
             .map_err(|error| format!("failed to start IPC worker: {error}"))?;
 
-        let snapshot = ready_receiver
-            .recv()
-            .map_err(|_| "terminald IPC worker exited before connecting".to_owned())??;
+        let snapshot = match ready_receiver.recv() {
+            Ok(Ok(snapshot)) => snapshot,
+            Ok(Err(error)) => {
+                let _ = join_handle.join();
+                return Err(error);
+            }
+            Err(_) => {
+                let _ = join_handle.join();
+                return Err("terminald IPC worker exited before connecting".to_owned());
+            }
+        };
         Ok((
             Self {
                 commands: command_sender,
-                updates: Arc::new(Mutex::new(update_receiver)),
+                updates: Arc::new(Mutex::new(Some(update_receiver))),
+                join_handle: Arc::new(Mutex::new(Some(join_handle))),
             },
             snapshot,
         ))
@@ -184,11 +196,26 @@ impl WorkerHandle {
         let Ok(receiver) = self.updates.lock() else {
             return Vec::new();
         };
+        let Some(receiver) = receiver.as_ref() else {
+            return Vec::new();
+        };
         let mut updates = Vec::new();
         while let Ok(update) = receiver.try_recv() {
             updates.push(update);
         }
         updates
+    }
+
+    fn shutdown(&self) {
+        if let Ok(mut receiver) = self.updates.lock() {
+            receiver.take();
+        }
+        let _ = self.commands.send(WorkerCommand::Shutdown);
+        if let Ok(mut join_handle) = self.join_handle.lock()
+            && let Some(join_handle) = join_handle.take()
+        {
+            let _ = join_handle.join();
+        }
     }
 }
 
@@ -200,7 +227,8 @@ struct SessionBinding {
 
 fn connect_session(args: &AppArgs) -> Result<(Client, SessionBinding, FullSnapshot), String> {
     let socket = args.socket.clone().unwrap_or_else(default_socket_path);
-    let mut client = Client::connect(&socket).map_err(|error| connection_error(&socket, error))?;
+    let mut client = Client::connect_with_timeout(&socket, IPC_IO_TIMEOUT)
+        .map_err(|error| connection_error(&socket, error))?;
     let capabilities = client.daemon_capabilities();
     let required = CAP_RENDER_DELTA_V1
         | CAP_SEMANTIC_KEY_INPUT_V1
@@ -344,6 +372,7 @@ fn worker_loop(
                 }
                 WorkerCommand::Mouse(input) => send_mouse(&mut client, binding, input, &updates),
                 WorkerCommand::Resize(size) => send_resize(&mut client, binding, size, &updates),
+                WorkerCommand::Shutdown => quit = true,
             },
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => quit = true,
@@ -428,6 +457,7 @@ fn worker_command_name(command: &WorkerCommand) -> &'static str {
             MouseEventKind::WheelDown => "mouse_wheel_down",
         },
         WorkerCommand::Resize(_) => "resize",
+        WorkerCommand::Shutdown => "shutdown",
     }
 }
 
@@ -1253,7 +1283,11 @@ impl gpui::EntityInputHandler for TermsteadView {
 fn run_with_args(args: AppArgs) -> Result<(), String> {
     let started = Instant::now();
     let (worker, snapshot) = WorkerHandle::start(&args)?;
-    TerminalModel::from_snapshot(snapshot.clone()).map_err(|error| error.to_string())?;
+    let shutdown_worker = worker.clone();
+    if let Err(error) = TerminalModel::from_snapshot(snapshot.clone()) {
+        shutdown_worker.shutdown();
+        return Err(error.to_string());
+    }
     let exit_after = args.exit_after_ms.map(Duration::from_millis);
     Application::new().run(move |cx: &mut App| {
         let window_args = args.clone();
@@ -1324,6 +1358,7 @@ fn run_with_args(args: AppArgs) -> Result<(), String> {
         .expect("open Termstead window");
         cx.activate(true);
     });
+    shutdown_worker.shutdown();
     Ok(())
 }
 
@@ -1452,7 +1487,8 @@ mod tests {
         let (commands, _receiver) = mpsc::sync_channel(1);
         let handle = WorkerHandle {
             commands,
-            updates: Arc::new(Mutex::new(mpsc::channel().1)),
+            updates: Arc::new(Mutex::new(Some(mpsc::channel().1))),
+            join_handle: Arc::new(Mutex::new(None)),
         };
         let first = MouseInput {
             kind: MouseEventKind::Move,

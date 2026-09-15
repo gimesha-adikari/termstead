@@ -3,6 +3,7 @@
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::time::Duration;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -332,6 +333,14 @@ pub struct Client {
 
 impl Client {
     pub fn connect(path: &Path) -> Result<Self, ClientError> {
+        Self::connect_inner(path, None)
+    }
+
+    pub fn connect_with_timeout(path: &Path, timeout: Duration) -> Result<Self, ClientError> {
+        Self::connect_inner(path, Some(timeout))
+    }
+
+    fn connect_inner(path: &Path, timeout: Option<Duration>) -> Result<Self, ClientError> {
         let stream = UnixStream::connect(path)?;
         let writer = stream.try_clone()?;
         let mut client = Self {
@@ -340,8 +349,19 @@ impl Client {
             next_request_id: 1,
             daemon_capabilities: 0,
         };
+        if let Some(timeout) = timeout {
+            client.set_io_timeout(timeout)?;
+        }
         client.handshake()?;
         Ok(client)
+    }
+
+    fn set_io_timeout(&self, timeout: Duration) -> Result<(), ClientError> {
+        self.reader.set_read_timeout(Some(timeout))?;
+        self.reader.set_write_timeout(Some(timeout))?;
+        self.writer.set_read_timeout(Some(timeout))?;
+        self.writer.set_write_timeout(Some(timeout))?;
+        Ok(())
     }
 
     pub fn handshake(&mut self) -> Result<(), ClientError> {
