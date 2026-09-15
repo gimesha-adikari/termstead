@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -88,6 +89,7 @@ struct TextRunSource {
     strikethrough: Option<StrikethroughStyle>,
     attrs: u16,
     decoration_color: Hsla,
+    contains_combining: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -420,7 +422,7 @@ impl TerminalRenderer {
             return metrics;
         }
         let mut base_font = font(self.config.font_family.clone());
-        base_font.features = FontFeatures::disable_ligatures();
+        base_font.features = terminal_font_features();
         base_font.fallbacks = Some(FontFallbacks::from_fonts(
             self.config.fallback_families.clone(),
         ));
@@ -521,16 +523,12 @@ impl TerminalRenderer {
                 strikethrough,
                 attrs: cell.attrs,
                 decoration_color,
+                contains_combining: !cell.zero_width.is_empty(),
             };
             let can_group = cell.width == 1
-                && current.as_ref().is_some_and(|previous| {
-                    previous.start_column + previous.columns == source.start_column
-                        && previous.font == source.font
-                        && previous.color == source.color
-                        && previous.underline == source.underline
-                        && previous.strikethrough == source.strikethrough
-                        && previous.decoration_color == source.decoration_color
-                });
+                && current
+                    .as_ref()
+                    .is_some_and(|previous| can_group_text(previous, &source));
             if can_group {
                 if let Some(previous) = current.as_mut() {
                     previous.text.push_str(&source.text);
@@ -618,6 +616,30 @@ fn shape_run(source: TextRunSource, metrics: TextMetrics, window: &mut Window) -
         attrs: source.attrs,
         decoration_color: source.decoration_color,
     }
+}
+
+fn can_group_text(previous: &TextRunSource, source: &TextRunSource) -> bool {
+    previous.start_column + previous.columns == source.start_column
+        && previous.font == source.font
+        && previous.color == source.color
+        && previous.underline == source.underline
+        && previous.strikethrough == source.strikethrough
+        && previous.decoration_color == source.decoration_color
+        && previous.attrs == source.attrs
+        && !previous.contains_combining
+        && !source.contains_combining
+}
+
+fn terminal_font_features() -> FontFeatures {
+    // GPUI 0.2.2's convenience method only disables `calt`. Explicitly turn
+    // off the common optional ligature features as well; Linux GPUI forwards
+    // these tags to Cosmic Text/fontdb. Required ligatures remain font-owned.
+    FontFeatures(Arc::new(vec![
+        ("calt".to_owned(), 0),
+        ("clig".to_owned(), 0),
+        ("dlig".to_owned(), 0),
+        ("liga".to_owned(), 0),
+    ]))
 }
 
 fn display_text(cell: &CellWire) -> String {
@@ -792,15 +814,6 @@ fn paint_manual_decorations(
     } else if text.attrs & ATTR_DASHED_UNDERLINE != 0 {
         paint_dashed_line(left, right, underline_y, 3.0, text.decoration_color, window);
     }
-    if text.attrs & ATTR_STRIKEOUT != 0 {
-        window.paint_quad(fill(
-            Bounds {
-                origin: point(left, origin.y + metrics.cell_height * 0.55),
-                size: size(width, px(1.0)),
-            },
-            text.decoration_color,
-        ));
-    }
 }
 
 fn paint_dashed_line(
@@ -892,7 +905,26 @@ fn should_force_cell_width(text: &str, columns: u16) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{rows_requiring_rebuild, should_force_cell_width};
+    use super::{
+        TextRunSource, can_group_text, rows_requiring_rebuild, should_force_cell_width,
+        terminal_font_features,
+    };
+    use gpui::{Hsla, UnderlineStyle, font};
+
+    fn source(start_column: u16, contains_combining: bool, attrs: u16) -> TextRunSource {
+        TextRunSource {
+            start_column,
+            columns: 1,
+            text: String::new(),
+            font: font("test"),
+            color: Hsla::default(),
+            underline: None::<UnderlineStyle>,
+            strikethrough: None,
+            attrs,
+            decoration_color: Hsla::default(),
+            contains_combining,
+        }
+    }
 
     #[test]
     fn row_rebuild_plan_is_localized() {
@@ -922,5 +954,29 @@ mod tests {
         assert!(should_force_cell_width("abc", 3));
         assert!(!should_force_cell_width("é", 1));
         assert!(!should_force_cell_width("界", 2));
+    }
+
+    #[test]
+    fn combining_cells_are_boundaries_between_terminal_text_runs() {
+        let plain = source(0, false, 0);
+        let combining = source(1, true, 0);
+        let following = source(1, false, 0);
+        assert!(!can_group_text(&plain, &combining));
+        assert!(!can_group_text(&combining, &source(2, false, 0)));
+        assert!(can_group_text(&plain, &following));
+        assert!(!can_group_text(&plain, &source(1, false, 1)));
+    }
+
+    #[test]
+    fn terminal_font_features_disable_optional_ligatures_explicitly() {
+        assert_eq!(
+            terminal_font_features().tag_value_list(),
+            [
+                ("calt".to_owned(), 0),
+                ("clig".to_owned(), 0),
+                ("dlig".to_owned(), 0),
+                ("liga".to_owned(), 0),
+            ]
+        );
     }
 }

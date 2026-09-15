@@ -67,6 +67,13 @@ pub enum ModelError {
         row: usize,
         column: usize,
     },
+    OrphanWideContinuation {
+        row: usize,
+        column: usize,
+    },
+    InvalidCursorShape {
+        shape: u8,
+    },
     CursorOutOfBounds {
         row: u16,
         column: u16,
@@ -122,6 +129,13 @@ impl fmt::Display for ModelError {
             }
             Self::BrokenWideCell { row, column } => {
                 write!(f, "wide cell ({column},{row}) lacks a continuation cell")
+            }
+            Self::OrphanWideContinuation { row, column } => write!(
+                f,
+                "wide-cell continuation ({column},{row}) lacks a wide leading cell"
+            ),
+            Self::InvalidCursorShape { shape } => {
+                write!(f, "cursor has unsupported shape code {shape}")
             }
             Self::CursorOutOfBounds { row, column } => {
                 write!(f, "cursor ({column},{row}) is outside the grid")
@@ -256,9 +270,8 @@ impl TerminalModel {
             return Err(DeltaApplyError::Model(ModelError::InvalidSize(size)));
         }
         validate_grid_size(size).map_err(DeltaApplyError::Model)?;
-        if let Some(cursor) = delta.cursor.as_ref() {
-            validate_cursor(cursor, size).map_err(DeltaApplyError::Model)?;
-        }
+        let cursor = delta.cursor.as_ref().unwrap_or(&self.cursor);
+        validate_cursor(cursor, size).map_err(DeltaApplyError::Model)?;
 
         let mut rows = if size == self.size {
             self.rows.clone()
@@ -483,6 +496,11 @@ fn validate_grid_size(size: GridSize) -> Result<(), ModelError> {
 }
 
 fn validate_cursor(cursor: &CursorWire, size: GridSize) -> Result<(), ModelError> {
+    if cursor.shape > 4 {
+        return Err(ModelError::InvalidCursorShape {
+            shape: cursor.shape,
+        });
+    }
     if cursor.row >= size.rows || cursor.column >= size.columns {
         return Err(ModelError::CursorOutOfBounds {
             row: cursor.row,
@@ -505,6 +523,20 @@ fn validate_rows(rows: &[Vec<CellWire>], size: GridSize) -> Result<(), ModelErro
             validate_cell(cell, row_index, column)?;
             if cell.width == 2 && (column + 1 >= row.len() || row[column + 1].width != 0) {
                 return Err(ModelError::BrokenWideCell {
+                    row: row_index,
+                    column,
+                });
+            }
+            // Alacritty can use a trailing width-0 sentinel for a wide glyph
+            // that reflowed across a wrapped row. Every other continuation
+            // must be immediately preceded by a width-2 leading cell. This
+            // catches a partial delta that updates only the old wide lead and
+            // would otherwise leave stale continuation state behind.
+            if cell.width == 0
+                && column + 1 < row.len()
+                && (column == 0 || row[column - 1].width != 2)
+            {
+                return Err(ModelError::OrphanWideContinuation {
                     row: row_index,
                     column,
                 });
@@ -746,5 +778,125 @@ mod tests {
             TerminalModel::from_snapshot(value),
             Err(ModelError::InvalidCellWidth { .. })
         ));
+    }
+
+    #[test]
+    fn partial_wide_lead_replacement_rejects_stale_continuation() {
+        let mut snapshot = snapshot();
+        snapshot.rows[0][1] = CellWire {
+            base: '界',
+            zero_width: Vec::new(),
+            fg: ColorWire::Default,
+            bg: ColorWire::Default,
+            underline_color: None,
+            attrs: 0,
+            width: 2,
+            hyperlink: None,
+        };
+        snapshot.rows[0][2] = CellWire {
+            base: ' ',
+            zero_width: Vec::new(),
+            fg: ColorWire::Default,
+            bg: ColorWire::Default,
+            underline_color: None,
+            attrs: 0,
+            width: 0,
+            hyperlink: None,
+        };
+        let mut model = TerminalModel::from_snapshot(snapshot).unwrap();
+        model.clear_dirty();
+        let before = model.clone();
+
+        let error = model
+            .apply_delta(RenderDelta {
+                session_id: SessionId([7; 16]),
+                base_revision: Revision(1),
+                new_revision: Revision(2),
+                size: None,
+                title: None,
+                display_offset: None,
+                cursor: None,
+                rows: vec![RowDelta {
+                    row: 0,
+                    start_column: 1,
+                    cells: vec![cell('Z')],
+                }],
+            })
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            DeltaApplyError::Model(ModelError::OrphanWideContinuation { row: 0, column: 2 })
+        ));
+        assert_eq!(model.rows(), before.rows());
+        assert_eq!(model.revision(), before.revision());
+    }
+
+    #[test]
+    fn resize_without_cursor_rejects_an_out_of_bounds_existing_cursor() {
+        let mut snapshot = snapshot();
+        snapshot.cursor = CursorWire {
+            row: 1,
+            column: 3,
+            ..snapshot.cursor
+        };
+        let mut model = TerminalModel::from_snapshot(snapshot).unwrap();
+        model.clear_dirty();
+        let before = model.clone();
+        let size = GridSize::new(2, 1);
+
+        let error = model
+            .apply_delta(RenderDelta {
+                session_id: SessionId([7; 16]),
+                base_revision: Revision(1),
+                new_revision: Revision(2),
+                size: Some(size),
+                title: None,
+                display_offset: None,
+                cursor: None,
+                rows: vec![RowDelta {
+                    row: 0,
+                    start_column: 0,
+                    cells: vec![cell('x'); usize::from(size.columns)],
+                }],
+            })
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            DeltaApplyError::Model(ModelError::CursorOutOfBounds { .. })
+        ));
+        assert_eq!(model.size(), before.size());
+        assert_eq!(model.cursor(), before.cursor());
+        assert_eq!(model.revision(), before.revision());
+    }
+
+    #[test]
+    fn unsupported_cursor_shape_is_rejected_without_model_mutation() {
+        let mut model = TerminalModel::from_snapshot(snapshot()).unwrap();
+        model.clear_dirty();
+        let before = model.clone();
+        let error = model
+            .apply_delta(RenderDelta {
+                session_id: SessionId([7; 16]),
+                base_revision: Revision(1),
+                new_revision: Revision(2),
+                size: None,
+                title: None,
+                display_offset: None,
+                cursor: Some(CursorWire {
+                    shape: 5,
+                    ..before.cursor.clone()
+                }),
+                rows: Vec::new(),
+            })
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            DeltaApplyError::Model(ModelError::InvalidCursorShape { shape: 5 })
+        ));
+        assert_eq!(model.cursor(), before.cursor());
+        assert_eq!(model.revision(), before.revision());
     }
 }

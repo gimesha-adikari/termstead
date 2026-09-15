@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SendError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -33,7 +33,8 @@ use termstead_terminal_render::{
     key_input_from_sample,
 };
 
-const UI_PUMP_INTERVAL: Duration = Duration::from_millis(33);
+const UI_ACTIVE_PUMP_INTERVAL: Duration = Duration::from_millis(33);
+const UI_IDLE_PUMP_INTERVAL: Duration = Duration::from_millis(250);
 const IPC_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(60);
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
@@ -95,11 +96,16 @@ enum WorkerUpdate {
     Disconnected(String),
 }
 
-/// A bounded, non-blocking command handle shared by GPUI event callbacks.
+/// A bounded command handle shared by GPUI event callbacks.
+///
+/// Required commands apply bounded backpressure so terminal input and
+/// revision acknowledgements are not silently discarded. High-rate mouse
+/// movement is the one intentionally coalesced path.
 #[derive(Clone)]
 struct WorkerHandle {
     commands: SyncSender<WorkerCommand>,
     updates: Arc<Mutex<Receiver<WorkerUpdate>>>,
+    pending_mouse_move: Arc<Mutex<Option<MouseInput>>>,
 }
 
 impl WorkerHandle {
@@ -107,6 +113,8 @@ impl WorkerHandle {
         let (command_sender, command_receiver) = mpsc::sync_channel(128);
         let (update_sender, update_receiver) = mpsc::sync_channel(32);
         let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
+        let pending_mouse_move = Arc::new(Mutex::new(None));
+        let worker_pending_mouse_move = pending_mouse_move.clone();
         let worker_args = args.clone();
         thread::Builder::new()
             .name("termstead-ipc-client".to_owned())
@@ -119,6 +127,7 @@ impl WorkerHandle {
                         snapshot.revision,
                         command_receiver,
                         update_sender,
+                        worker_pending_mouse_move,
                     );
                 }
                 Err(error) => {
@@ -134,20 +143,35 @@ impl WorkerHandle {
             Self {
                 commands: command_sender,
                 updates: Arc::new(Mutex::new(update_receiver)),
+                pending_mouse_move,
             },
             snapshot,
         ))
     }
 
-    fn try_send(&self, command: WorkerCommand) -> bool {
-        match self.commands.try_send(command) {
+    fn send(&self, command: WorkerCommand) -> bool {
+        if let WorkerCommand::Mouse(input) = &command {
+            if input.kind == MouseEventKind::Move {
+                let Ok(mut pending) = self.pending_mouse_move.lock() else {
+                    eprintln!(
+                        "TERMSTEAD_IPC_COMMAND_DROPPED kind=mouse_move reason=pending_slot_poisoned"
+                    );
+                    return false;
+                };
+                *pending = Some(input.clone());
+                return true;
+            }
+        }
+
+        match self.commands.send(command) {
             Ok(()) => true,
-            Err(TrySendError::Full(WorkerCommand::Mouse(input)))
-                if input.kind == MouseEventKind::Move =>
-            {
+            Err(SendError(command)) => {
+                eprintln!(
+                    "TERMSTEAD_IPC_COMMAND_DROPPED kind={} reason=worker_disconnected",
+                    worker_command_name(&command)
+                );
                 false
             }
-            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => false,
         }
     }
 
@@ -275,12 +299,16 @@ fn worker_loop(
     initial_revision: Revision,
     commands: Receiver<WorkerCommand>,
     updates: SyncSender<WorkerUpdate>,
+    pending_mouse_move: Arc<Mutex<Option<MouseInput>>>,
 ) {
     let mut acknowledged_revision = initial_revision;
     let mut in_flight_revision = initial_revision;
     let mut awaiting_acknowledgement = false;
     let mut quit = false;
     while !quit {
+        if let Some(input) = take_pending_mouse_move(&pending_mouse_move) {
+            send_mouse(&mut client, binding, input, &updates);
+        }
         let timeout = if awaiting_acknowledgement {
             IPC_IDLE_POLL_INTERVAL
         } else {
@@ -381,6 +409,29 @@ fn worker_loop(
             attachment_id: binding.attachment_id,
         },
     );
+}
+
+fn take_pending_mouse_move(pending: &Mutex<Option<MouseInput>>) -> Option<MouseInput> {
+    pending.lock().ok()?.take()
+}
+
+fn worker_command_name(command: &WorkerCommand) -> &'static str {
+    match command {
+        WorkerCommand::Acknowledge(_) => "acknowledge",
+        WorkerCommand::RequestSnapshot => "request_snapshot",
+        WorkerCommand::Text(_) => "text",
+        WorkerCommand::Key(_) => "key",
+        WorkerCommand::Paste(_) => "paste",
+        WorkerCommand::Focus(_) => "focus",
+        WorkerCommand::Mouse(input) => match input.kind {
+            MouseEventKind::Move => "mouse_move",
+            MouseEventKind::Press => "mouse_press",
+            MouseEventKind::Release => "mouse_release",
+            MouseEventKind::WheelUp => "mouse_wheel_up",
+            MouseEventKind::WheelDown => "mouse_wheel_down",
+        },
+        WorkerCommand::Resize(_) => "resize",
+    }
 }
 
 fn request_snapshot(
@@ -627,28 +678,31 @@ impl TermsteadView {
             recent_paint_stats: VecDeque::with_capacity(16),
         };
         let focus_in = cx.on_focus_in(&view.focus, window, |this, _window, _cx| {
-            this.worker.try_send(WorkerCommand::Focus(true));
+            this.worker.send(WorkerCommand::Focus(true));
         });
         let blur = cx.on_blur(&view.focus, window, |this, _window, _cx| {
-            this.worker.try_send(WorkerCommand::Focus(false));
+            this.worker.send(WorkerCommand::Focus(false));
         });
         view._subscriptions.extend([focus_in, blur]);
         view.focus.focus(window);
         view.worker
-            .try_send(WorkerCommand::Acknowledge(view.model.revision()));
+            .send(WorkerCommand::Acknowledge(view.model.revision()));
         Ok(view)
     }
 
-    fn pump(&mut self, cx: &mut Context<Self>) {
+    fn pump(&mut self, cx: &mut Context<Self>) -> Duration {
         let mut changed = false;
+        let mut active = false;
         for update in self.worker.drain() {
             match update {
                 WorkerUpdate::Snapshot(snapshot) => match self.model.replace_snapshot(snapshot) {
                     Ok(()) => {
                         changed = true;
+                        active = true;
                         self.status = None;
                     }
                     Err(error) => {
+                        active = true;
                         self.status = Some(format!("invalid recovery snapshot: {error}"));
                     }
                 },
@@ -663,6 +717,7 @@ impl TermsteadView {
                         match self.model.apply_delta(delta) {
                             Ok(report) => {
                                 changed = true;
+                                active = true;
                                 eprintln!(
                                     "TERMSTEAD_DELTA base={} new={} rows_changed={} cells_changed={} cursor_changed={} size_changed={} model_apply_us={}",
                                     report.old_revision.0,
@@ -675,9 +730,10 @@ impl TermsteadView {
                                 );
                             }
                             Err(error) => {
+                                active = true;
                                 self.status =
                                     Some(format!("delta chain requires snapshot: {error}"));
-                                self.worker.try_send(WorkerCommand::RequestSnapshot);
+                                self.worker.send(WorkerCommand::RequestSnapshot);
                                 applied = false;
                                 break;
                             }
@@ -689,18 +745,20 @@ impl TermsteadView {
                         } else {
                             current_revision
                         };
-                        self.worker.try_send(WorkerCommand::Acknowledge(revision));
+                        self.worker.send(WorkerCommand::Acknowledge(revision));
                     }
                 }
                 WorkerUpdate::Error(error) => {
                     self.status = Some(error.clone());
                     eprintln!("termstead: {error}");
                     changed = true;
+                    active = true;
                 }
                 WorkerUpdate::Disconnected(error) => {
                     self.status = Some(format!("terminald disconnected: {error}"));
                     eprintln!("termstead: terminald disconnected: {error}");
                     changed = true;
+                    active = true;
                 }
             }
         }
@@ -708,11 +766,15 @@ impl TermsteadView {
             self.renderer.toggle_cursor_phase();
             self.last_blink = Instant::now();
             changed = true;
+            active = true;
         }
-        self.flush_resize();
+        let resize_pending = self.pending_resize.is_some();
+        let resize_sent = self.flush_resize();
+        active |= resize_pending || resize_sent || self.pending_resize.is_some();
         if changed {
             cx.notify();
         }
+        pump_interval(active)
     }
 
     fn note_resize(&mut self, bounds: Bounds<gpui::Pixels>, window: &Window) {
@@ -735,21 +797,27 @@ impl TermsteadView {
         self.pending_resize = Some((desired, Instant::now() + RESIZE_DEBOUNCE));
     }
 
-    fn flush_resize(&mut self) {
+    fn flush_resize(&mut self) -> bool {
         let Some((size, due)) = self.pending_resize else {
-            return;
+            return false;
         };
         if Instant::now() < due {
-            return;
+            return false;
         }
-        self.pending_resize = None;
-        if self.last_resize != Some(size) && self.worker.try_send(WorkerCommand::Resize(size)) {
+        if self.last_resize == Some(size) {
+            self.pending_resize = None;
+            return false;
+        }
+        if self.worker.send(WorkerCommand::Resize(size)) {
+            self.pending_resize = None;
             self.last_resize = Some(size);
             eprintln!(
                 "TERMSTEAD_RESIZE columns={} rows={} cell_px={}x{}",
                 size.columns, size.rows, size.cell_width_px, size.cell_height_px
             );
+            return true;
         }
+        true
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -785,7 +853,7 @@ impl TermsteadView {
             event_type,
             modifiers,
         );
-        self.worker.try_send(WorkerCommand::Key(input));
+        self.worker.send(WorkerCommand::Key(input));
         if ordinary_text {
             // GPUI's Linux platform would otherwise also commit key_char for
             // a held key after this listener returns, duplicating the semantic
@@ -801,7 +869,7 @@ impl TermsteadView {
             terminal_core::KeyEventType::Release,
             event.keystroke.modifiers,
         );
-        self.worker.try_send(WorkerCommand::Key(input));
+        self.worker.send(WorkerCommand::Key(input));
     }
 
     fn on_modifiers_changed(
@@ -945,7 +1013,7 @@ impl TermsteadView {
             caps_lock: self.locks.caps_lock,
             num_lock: self.locks.num_lock,
         };
-        self.worker.try_send(WorkerCommand::Mouse(MouseInput {
+        self.worker.send(WorkerCommand::Mouse(MouseInput {
             kind,
             button,
             buttons_down: self.buttons_down,
@@ -971,7 +1039,7 @@ impl TermsteadView {
                 "TERMSTEAD_CLIPBOARD_TEST wrote={CLIPBOARD_TEST_TEXT:?} read_back=NOT_ATTEMPTED_WAYLAND_GPUI_0_2_2 primary_selection=SUPPORTED_API_NOT_TESTED paste_path=KNOWN_TEST_TEXT"
             );
             self.worker
-                .try_send(WorkerCommand::Paste(CLIPBOARD_TEST_TEXT.to_owned()));
+                .send(WorkerCommand::Paste(CLIPBOARD_TEST_TEXT.to_owned()));
             return;
         }
 
@@ -980,7 +1048,7 @@ impl TermsteadView {
             "TERMSTEAD_CLIPBOARD_TEST wrote={CLIPBOARD_TEST_TEXT:?} read_back={read_back:?} primary_selection=SUPPORTED_API_NOT_TESTED"
         );
         if let Some(text) = read_back {
-            self.worker.try_send(WorkerCommand::Paste(text));
+            self.worker.send(WorkerCommand::Paste(text));
         }
     }
 
@@ -1009,21 +1077,12 @@ impl TermsteadView {
             "TERMSTEAD_CLIPBOARD paste_action=PasteRequest bytes={}",
             text.len()
         );
-        self.worker.try_send(WorkerCommand::Paste(text));
+        self.worker.send(WorkerCommand::Paste(text));
     }
 }
 
 impl Render for TermsteadView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
-        if !self.startup_reported {
-            self.startup_reported = true;
-            eprintln!(
-                "TERMSTEAD_STARTUP_MS={:.3} session={} revision={}",
-                self.started.elapsed().as_secs_f64() * 1000.0,
-                self.model.session_id(),
-                self.model.revision().0
-            );
-        }
         let title = if self.model.title().is_empty() {
             "Termstead"
         } else {
@@ -1037,6 +1096,15 @@ impl Render for TermsteadView {
                 entity.update(cx, |view, cx| {
                     view.last_bounds = Some(bounds);
                     let stats = view.renderer.paint(bounds, &mut view.model, window, &mut *cx);
+                    if !view.startup_reported {
+                        view.startup_reported = true;
+                        eprintln!(
+                            "TERMSTEAD_STARTUP_MS={:.3} session={} revision={}",
+                            view.started.elapsed().as_secs_f64() * 1000.0,
+                            view.model.session_id(),
+                            view.model.revision().0
+                        );
+                    }
                     view.recent_paint_stats.push_back(stats);
                     while view.recent_paint_stats.len() > 16 {
                         view.recent_paint_stats.pop_front();
@@ -1081,6 +1149,14 @@ impl Render for TermsteadView {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_scroll_wheel(cx.listener(Self::on_scroll))
             .child(terminal.size_full())
+    }
+}
+
+fn pump_interval(active: bool) -> Duration {
+    if active {
+        UI_ACTIVE_PUMP_INTERVAL
+    } else {
+        UI_IDLE_PUMP_INTERVAL
     }
 }
 
@@ -1130,7 +1206,7 @@ impl gpui::EntityInputHandler for TermsteadView {
         _cx: &mut Context<Self>,
     ) {
         if !text.is_empty() {
-            self.worker.try_send(WorkerCommand::Text(text.to_owned()));
+            self.worker.send(WorkerCommand::Text(text.to_owned()));
         }
         self.ime.text.clear();
         self.ime.marked_range = None;
@@ -1225,13 +1301,14 @@ fn run_with_args(args: AppArgs) -> Result<(), String> {
                 let pump_entity = entity.clone();
                 window
                     .spawn(cx, async move |cx| {
+                        let mut pump_interval = UI_ACTIVE_PUMP_INTERVAL;
                         loop {
-                            Timer::after(UI_PUMP_INTERVAL).await;
-                            if cx
+                            Timer::after(pump_interval).await;
+                            match cx
                                 .update(|_, cx| pump_entity.update(cx, |view, cx| view.pump(cx)))
-                                .is_err()
                             {
-                                break;
+                                Ok(next_interval) => pump_interval = next_interval,
+                                Err(_) => break,
                             }
                         }
                     })
@@ -1364,5 +1441,44 @@ mod tests {
         assert!(modifiers.contains(terminal_core::KeyModifiers::SUPER));
         assert!(modifiers.contains(terminal_core::KeyModifiers::CAPS_LOCK));
         assert!(modifiers.contains(terminal_core::KeyModifiers::NUM_LOCK));
+    }
+
+    #[test]
+    fn idle_pump_backoff_keeps_active_updates_responsive() {
+        assert_eq!(pump_interval(true), Duration::from_millis(33));
+        assert_eq!(pump_interval(false), Duration::from_millis(250));
+        assert!(pump_interval(false) > pump_interval(true));
+    }
+
+    #[test]
+    fn mouse_moves_coalesce_without_using_required_command_capacity() {
+        let (commands, _receiver) = mpsc::sync_channel(1);
+        let pending = Arc::new(Mutex::new(None));
+        let handle = WorkerHandle {
+            commands,
+            updates: Arc::new(Mutex::new(mpsc::channel().1)),
+            pending_mouse_move: pending.clone(),
+        };
+        let first = MouseInput {
+            kind: MouseEventKind::Move,
+            button: None,
+            buttons_down: MouseButtons::empty(),
+            column: 1,
+            row: 2,
+            modifiers: terminal_core::KeyModifiers::empty(),
+        };
+        let second = MouseInput {
+            column: 7,
+            row: 8,
+            ..first.clone()
+        };
+
+        assert!(handle.send(WorkerCommand::Mouse(first)));
+        assert!(handle.send(WorkerCommand::Mouse(second.clone())));
+        assert_eq!(take_pending_mouse_move(&pending), Some(second));
+        assert!(matches!(
+            handle.commands.try_send(WorkerCommand::RequestSnapshot),
+            Ok(())
+        ));
     }
 }
