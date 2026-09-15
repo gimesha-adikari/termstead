@@ -15,9 +15,9 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use slint::{Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
 use termstead_ui_common::{
-    CELL_HEIGHT_PX, CELL_WIDTH_PX, CellRect, TERMINAL_COLUMNS, TERMINAL_ROWS, UiModel, Workload,
-    build_render_plan, daemon_smoke, raster_dimensions, rasterize_terminal, validate_geometry,
-    virtual_rows,
+    CELL_HEIGHT_PX, CELL_WIDTH_PX, CellRect, LIST_ROWS, TERMINAL_COLUMNS, TERMINAL_ROWS, UiModel,
+    Workload, build_render_plan, daemon_smoke, raster_dimensions, rasterize_terminal,
+    validate_geometry, virtual_rows,
 };
 
 slint::slint! {
@@ -181,7 +181,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let app = ProofWindow::new()?;
     let rows = VecModel::from(
-        virtual_rows(0, 32)
+        virtual_rows(0, LIST_ROWS)
             .into_iter()
             .map(SharedString::from)
             .collect::<Vec<_>>(),
