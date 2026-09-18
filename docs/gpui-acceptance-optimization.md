@@ -227,6 +227,20 @@ Memory miss classification: `MOSTLY GPUI/GPU-LOADER/DRIVER FLOOR`. This does
 not waive the product RSS target; the full path remains above 60 MiB combined
 RSS.
 
+The three corrected 30-second full-path runs also retained the long-idle
+`smaps_rollup` fields. The values below are medians of each process's per-run
+sample medians; the combined RSS value is the median of the per-sample
+GUI+daemon+shell sums.
+
+| process | RSS KiB | PSS KiB | Private_Clean KiB | Private_Dirty KiB | Anonymous KiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| GUI | 76,156 | 48,279 | 31,788 | 10,800 | 10,800 |
+| daemon | 7,420 | 5,215 | 1,272 | 3,936 | 3,936 |
+| shell | 8,476 | 4,959 | 272 | 4,292 | 4,292 |
+
+Combined RSS median: `92,048 KiB`. PSS and private mappings are reported to
+explain the RSS floor; they do not replace the RSS target.
+
 ## Feature matrix and GPUI version
 
 The app already pins `gpui = 0.2.2` with `default-features = false`. The gate
