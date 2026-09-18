@@ -92,13 +92,42 @@ read_field() {
     fi
 }
 
-read_ticks() {
+read_stat_field() {
     local pid="$1"
+    local field="$2"
     if [[ -r "/proc/${pid}/stat" ]]; then
-        awk '{ print $14 + $15 }' "/proc/${pid}/stat" 2>/dev/null || true
+        awk -v field="${field}" '
+            {
+                last_close = 0
+                for (i = 1; i <= length($0); i++) {
+                    if (substr($0, i, 1) == ")") last_close = i
+                }
+                rest = substr($0, last_close + 2)
+                split(rest, values, " ")
+                if (last_close > 0) print values[field - 2]
+            }
+        ' "/proc/${pid}/stat" 2>/dev/null || true
     else
         echo
     fi
+}
+
+read_stat_field_or_zero() {
+    local value
+    value="$(read_stat_field "$1" "$2")"
+    if [[ -n "${value}" ]]; then
+        echo "${value}"
+    else
+        echo 0
+    fi
+}
+
+read_utime() {
+    read_stat_field "$1" 14
+}
+
+read_stime() {
+    read_stat_field "$1" 15
 }
 
 read_threads() {
@@ -124,6 +153,25 @@ child_metric() {
         total=$((total + $(read_field "${child}" "${field}")))
     done < <(child_pids)
     echo "${total}"
+}
+
+child_stat_total() {
+    local field="$1"
+    local total=0
+    local child
+    while read -r child; do
+        [[ -n "${child}" && -r "/proc/${child}/stat" ]] || continue
+        total=$((total + $(read_stat_field_or_zero "${child}" "${field}")))
+    done < <(child_pids)
+    echo "${total}"
+}
+
+child_utime() {
+    child_stat_total 14
+}
+
+child_stime() {
+    child_stat_total 15
 }
 
 child_threads() {
@@ -189,7 +237,7 @@ sample_runtime() {
         local now_ns
         now_ns="$(date +%s%N)"
         local gui_rss gui_pss gui_private_clean gui_private_dirty gui_anonymous
-        local gui_shared_clean gui_shared_dirty gui_swap gui_ticks gui_threads
+        local gui_shared_clean gui_shared_dirty gui_swap gui_utime gui_stime gui_threads
         gui_rss="$(read_field "${app_pid}" Rss)"
         gui_pss="$(read_field "${app_pid}" Pss)"
         gui_private_clean="$(read_field "${app_pid}" Private_Clean)"
@@ -198,14 +246,16 @@ sample_runtime() {
         gui_shared_clean="$(read_field "${app_pid}" Shared_Clean)"
         gui_shared_dirty="$(read_field "${app_pid}" Shared_Dirty)"
         gui_swap="$(read_field "${app_pid}" Swap)"
-        gui_ticks="$(read_ticks "${app_pid}")"
-        [[ -n "${gui_ticks}" ]] || break
+        gui_utime="$(read_utime "${app_pid}")"
+        gui_stime="$(read_stime "${app_pid}")"
+        [[ -n "${gui_utime}" && -n "${gui_stime}" ]] || break
         gui_threads="$(read_threads "${app_pid}")"
 
         local daemon_rss=0 daemon_pss=0 daemon_private_clean=0 daemon_private_dirty=0
         local daemon_anonymous=0 daemon_shared_clean=0 daemon_shared_dirty=0 daemon_swap=0
-        local daemon_threads=0 shell_rss=0 shell_pss=0 shell_private_clean=0 shell_private_dirty=0
+        local daemon_utime=0 daemon_stime=0 daemon_threads=0 shell_rss=0 shell_pss=0 shell_private_clean=0 shell_private_dirty=0
         local shell_anonymous=0 shell_shared_clean=0 shell_shared_dirty=0 shell_swap=0 shell_threads=0
+        local shell_utime=0 shell_stime=0
         if [[ -n "${daemon_pid}" ]] && [[ -r "/proc/${daemon_pid}/stat" ]]; then
             daemon_rss="$(read_field "${daemon_pid}" Rss)"
             daemon_pss="$(read_field "${daemon_pid}" Pss)"
@@ -215,6 +265,8 @@ sample_runtime() {
             daemon_shared_clean="$(read_field "${daemon_pid}" Shared_Clean)"
             daemon_shared_dirty="$(read_field "${daemon_pid}" Shared_Dirty)"
             daemon_swap="$(read_field "${daemon_pid}" Swap)"
+            daemon_utime="$(read_stat_field_or_zero "${daemon_pid}" 14)"
+            daemon_stime="$(read_stat_field_or_zero "${daemon_pid}" 15)"
             daemon_threads="$(read_threads "${daemon_pid}")"
             shell_rss="$(child_metric Rss)"
             shell_pss="$(child_metric Pss)"
@@ -224,18 +276,20 @@ sample_runtime() {
             shell_shared_clean="$(child_metric Shared_Clean)"
             shell_shared_dirty="$(child_metric Shared_Dirty)"
             shell_swap="$(child_metric Swap)"
+            shell_utime="$(child_utime)"
+            shell_stime="$(child_stime)"
             shell_threads="$(child_threads)"
         fi
-        printf '%s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s\n' \
+        printf '%s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s\n' \
             "${now_ns}" "${gui_rss}" "${gui_pss}" "${gui_private_clean}" \
             "${gui_private_dirty}" "${gui_anonymous}" "${gui_shared_clean}" \
-            "${gui_shared_dirty}" "${gui_swap}" "${gui_ticks}" "${gui_threads}" \
+            "${gui_shared_dirty}" "${gui_swap}" "${gui_utime}" "${gui_stime}" "${gui_threads}" \
             "${daemon_rss}" "${daemon_pss}" "${daemon_private_clean}" \
             "${daemon_private_dirty}" "${daemon_anonymous}" "${daemon_shared_clean}" \
-            "${daemon_shared_dirty}" "${daemon_swap}" "${daemon_threads}" \
+            "${daemon_shared_dirty}" "${daemon_swap}" "${daemon_utime}" "${daemon_stime}" "${daemon_threads}" \
             "${shell_rss}" "${shell_pss}" "${shell_private_clean}" \
             "${shell_private_dirty}" "${shell_anonymous}" "${shell_shared_clean}" \
-            "${shell_shared_dirty}" "${shell_swap}" "${shell_threads}" "${sample_index}" \
+            "${shell_shared_dirty}" "${shell_swap}" "${shell_utime}" "${shell_stime}" "${shell_threads}" "${sample_index}" \
             >>"${sample_file}"
         sleep "${SAMPLE_INTERVAL}"
     done
@@ -257,7 +311,7 @@ sample_runtime() {
         }
         {
             now[++n] = $1
-            for (i = 2; i <= 29; i++) field[i, n] = $(i)
+            for (i = 2; i <= 34; i++) field[i, n] = $(i)
         }
         END {
             if (!n) {
@@ -266,14 +320,27 @@ sample_runtime() {
             }
             elapsed_s = (now[n] - now[1]) / 1000000000
             if (elapsed_s <= 0) elapsed_s = 0
-            raw_delta = field[10, n] - field[10, 1]
+            gui_utime_delta = field[10, n] - field[10, 1]
+            gui_stime_delta = field[11, n] - field[11, 1]
+            raw_delta = gui_utime_delta + gui_stime_delta
+            daemon_utime_delta = field[21, n] - field[21, 1]
+            daemon_stime_delta = field[22, n] - field[22, 1]
+            daemon_raw_delta = daemon_utime_delta + daemon_stime_delta
+            shell_utime_delta = field[32, n] - field[32, 1]
+            shell_stime_delta = field[33, n] - field[33, 1]
+            shell_raw_delta = shell_utime_delta + shell_stime_delta
             if (elapsed_s > 0) cpu = sprintf("%.3f", (raw_delta / ticks_per_second) / elapsed_s * 100)
             else cpu = "unavailable"
-            printf "RESULT scenario=%s samples=%d elapsed_s=%.3f raw_ticks_first=%d raw_ticks_last=%d raw_ticks_delta=%d clk_tck=%d gui_cpu_percent=%s ", scenario, n, elapsed_s, field[10, 1], field[10, n], raw_delta, ticks_per_second, cpu
-            printf "gui_rss_kib=%.0f gui_pss_kib=%.0f gui_private_clean_kib=%.0f gui_private_dirty_kib=%.0f gui_anonymous_kib=%.0f gui_shared_clean_kib=%.0f gui_shared_dirty_kib=%.0f gui_swap_kib=%.0f gui_threads=%.0f ", median_column(2, n), median_column(3, n), median_column(4, n), median_column(5, n), median_column(6, n), median_column(7, n), median_column(8, n), median_column(9, n), median_column(11, n)
-            printf "daemon_rss_kib=%.0f daemon_pss_kib=%.0f daemon_private_clean_kib=%.0f daemon_private_dirty_kib=%.0f daemon_anonymous_kib=%.0f daemon_shared_clean_kib=%.0f daemon_shared_dirty_kib=%.0f daemon_swap_kib=%.0f daemon_threads=%.0f ", median_column(12, n), median_column(13, n), median_column(14, n), median_column(15, n), median_column(16, n), median_column(17, n), median_column(18, n), median_column(19, n), median_column(20, n)
-            printf "shell_rss_kib=%.0f shell_pss_kib=%.0f shell_private_clean_kib=%.0f shell_private_dirty_kib=%.0f shell_anonymous_kib=%.0f shell_shared_clean_kib=%.0f shell_shared_dirty_kib=%.0f shell_swap_kib=%.0f shell_threads=%.0f ", median_column(21, n), median_column(22, n), median_column(23, n), median_column(24, n), median_column(25, n), median_column(26, n), median_column(27, n), median_column(28, n), median_column(29, n)
-            printf "combined_rss_kib=%.0f\n", median_column(2, n) + median_column(12, n) + median_column(21, n)
+            if (elapsed_s > 0) daemon_cpu = sprintf("%.3f", (daemon_raw_delta / ticks_per_second) / elapsed_s * 100)
+            else daemon_cpu = "unavailable"
+            if (elapsed_s > 0) shell_cpu = sprintf("%.3f", (shell_raw_delta / ticks_per_second) / elapsed_s * 100)
+            else shell_cpu = "unavailable"
+            printf "RESULT scenario=%s samples=%d elapsed_s=%.3f gui_utime_first=%d gui_utime_last=%d gui_utime_delta=%d gui_stime_first=%d gui_stime_last=%d gui_stime_delta=%d raw_ticks_delta=%d clk_tck=%d gui_cpu_percent=%s ", scenario, n, elapsed_s, field[10, 1], field[10, n], gui_utime_delta, field[11, 1], field[11, n], gui_stime_delta, raw_delta, ticks_per_second, cpu
+            printf "daemon_utime_delta=%d daemon_stime_delta=%d daemon_raw_ticks_delta=%d daemon_cpu_percent=%s shell_utime_delta=%d shell_stime_delta=%d shell_raw_ticks_delta=%d shell_cpu_percent=%s ", daemon_utime_delta, daemon_stime_delta, daemon_raw_delta, daemon_cpu, shell_utime_delta, shell_stime_delta, shell_raw_delta, shell_cpu
+            printf "gui_rss_kib=%.0f gui_pss_kib=%.0f gui_private_clean_kib=%.0f gui_private_dirty_kib=%.0f gui_anonymous_kib=%.0f gui_shared_clean_kib=%.0f gui_shared_dirty_kib=%.0f gui_swap_kib=%.0f gui_threads=%.0f ", median_column(2, n), median_column(3, n), median_column(4, n), median_column(5, n), median_column(6, n), median_column(7, n), median_column(8, n), median_column(9, n), median_column(12, n)
+            printf "daemon_rss_kib=%.0f daemon_pss_kib=%.0f daemon_private_clean_kib=%.0f daemon_private_dirty_kib=%.0f daemon_anonymous_kib=%.0f daemon_shared_clean_kib=%.0f daemon_shared_dirty_kib=%.0f daemon_swap_kib=%.0f daemon_threads=%.0f ", median_column(13, n), median_column(14, n), median_column(15, n), median_column(16, n), median_column(17, n), median_column(18, n), median_column(19, n), median_column(20, n), median_column(23, n)
+            printf "shell_rss_kib=%.0f shell_pss_kib=%.0f shell_private_clean_kib=%.0f shell_private_dirty_kib=%.0f shell_anonymous_kib=%.0f shell_shared_clean_kib=%.0f shell_shared_dirty_kib=%.0f shell_swap_kib=%.0f shell_threads=%.0f ", median_column(24, n), median_column(25, n), median_column(26, n), median_column(27, n), median_column(28, n), median_column(29, n), median_column(30, n), median_column(31, n), median_column(34, n)
+            printf "combined_rss_kib=%.0f\n", median_column(2, n) + median_column(13, n) + median_column(24, n)
         }' "${sample_file}"
     echo "METRICS scenario=${name} log=${log_file} samples=${sample_file}"
     if rg -q 'TERMSTEAD_BENCHMARK_METRICS' "${log_file}"; then
