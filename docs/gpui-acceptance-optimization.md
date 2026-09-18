@@ -101,8 +101,9 @@ summary.
 
 For the corrected set, empty-window GUI CPU is min 0.152%, median 0.609%,
 max 0.730%. Full-path GUI CPU is min 0.031%, median 0.275%, max 0.821%;
-full-path GUI plus daemon CPU is respectively 0.062%, 0.306%, and 0.882% in
-run order. The full-path result is therefore `CLOSE`, not a repeatable `PASS`.
+full-path GUI plus daemon CPU is 0.882%, 0.061%, and 0.306% in run order
+(min 0.061%, median 0.306%, max 0.882%). The full-path result is therefore
+`CLOSE`, not a repeatable `PASS`.
 
 ## Instrumentation findings
 
@@ -388,7 +389,7 @@ are also host limits.
 
 | target | status | evidence |
 | --- | --- | --- |
-| Full-path idle CPU `<=0.5%` | `CLOSE` | corrected three-run GUI-plus-daemon median 0.306%, range 0.062%--0.882%; earlier normal runs were higher |
+| Full-path idle CPU `<=0.5%` | `CLOSE` | corrected three-run GUI-plus-daemon median 0.306%, range 0.061%--0.882%; earlier normal runs were higher |
 | Combined RSS `<=60 MiB` | `MISSED` | corrected full-path median 92,048 KiB RSS |
 | Warm startup `<=200 ms` | `MET` | release full-path `TERMSTEAD_STARTUP_MS` values 95.603, 114.191, 148.795, and 152.713 ms |
 | Cold-ish startup `<=400 ms` | `NOT MEASURED` | no cold-cache/process-start protocol was run |
