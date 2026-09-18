@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SendError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -17,11 +18,11 @@ use gpui::{
 };
 use terminal_core::{
     AcquireControlRequest, AcquireControlResponse, AttachSessionRequest, AttachSessionResponse,
-    CreateSessionRequest, CreateSessionResponse, DeltaSyncResponse, FocusChangedRequest,
-    FullSnapshot, GridSize, KeyInput, ListSessionsRequest, ListSessionsResponse, MouseButton,
-    MouseButtons, MouseEventKind, MouseInput, MouseInputRequest, PasteRequest, RenderDelta,
-    RequestDeltasRequest, Revision, SessionId, SessionLifecycle, SnapshotRequest, SnapshotResponse,
-    TextInputRequest,
+    CellWire, ColorWire, CreateSessionRequest, CreateSessionResponse, CursorWire,
+    DeltaSyncResponse, FocusChangedRequest, FullSnapshot, GridSize, KeyInput, ListSessionsRequest,
+    ListSessionsResponse, MouseButton, MouseButtons, MouseEventKind, MouseInput, MouseInputRequest,
+    PasteRequest, RenderDelta, RequestDeltasRequest, Revision, SessionId, SessionLifecycle,
+    SnapshotRequest, SnapshotResponse, TextInputRequest,
 };
 use terminal_ipc::{
     CAP_FOCUS_INPUT_V1, CAP_MOUSE_INPUT_V1, CAP_PASTE_V1, CAP_RENDER_DELTA_V1,
@@ -40,6 +41,203 @@ const IPC_IO_TIMEOUT: Duration = Duration::from_millis(500);
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(60);
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
 const CLIPBOARD_TEST_TEXT: &str = "termstead clipboard viability";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BenchmarkMode {
+    EmptyWindow,
+    StaticTerminal,
+    RealTerminal,
+}
+
+#[derive(Clone, Debug)]
+struct BenchmarkConfig {
+    mode: BenchmarkMode,
+    sync_enabled: bool,
+    cursor_blink_enabled: bool,
+    counters: BenchmarkCounters,
+}
+
+impl BenchmarkConfig {
+    fn from_args(args: &AppArgs) -> Result<Self, String> {
+        if args.benchmark_empty_window && args.benchmark_static_terminal {
+            return Err(
+                "--benchmark-empty-window and --benchmark-static-terminal are mutually exclusive"
+                    .to_owned(),
+            );
+        }
+
+        let mode = if args.benchmark_empty_window {
+            BenchmarkMode::EmptyWindow
+        } else if args.benchmark_static_terminal {
+            BenchmarkMode::StaticTerminal
+        } else {
+            BenchmarkMode::RealTerminal
+        };
+        let counters_requested = args.benchmark_instrumentation
+            || args.benchmark_empty_window
+            || args.benchmark_static_terminal
+            || args.benchmark_disable_sync
+            || args.benchmark_disable_cursor_blink
+            || args.benchmark_force_cursor_blink;
+        Ok(Self {
+            mode,
+            sync_enabled: !args.benchmark_disable_sync && mode != BenchmarkMode::StaticTerminal,
+            cursor_blink_enabled: !args.benchmark_disable_cursor_blink
+                && mode != BenchmarkMode::StaticTerminal,
+            counters: counters_requested
+                .then(BenchmarkCounters::enabled)
+                .unwrap_or_default(),
+        })
+    }
+
+    fn scenario_name(&self) -> &'static str {
+        match (self.mode, self.sync_enabled, self.cursor_blink_enabled) {
+            (BenchmarkMode::EmptyWindow, _, _) => "empty-window",
+            (BenchmarkMode::StaticTerminal, _, _) => "static-terminal",
+            (BenchmarkMode::RealTerminal, false, false) => "real-terminal-no-sync-no-blink",
+            (BenchmarkMode::RealTerminal, false, true) => "real-terminal-cursor-only",
+            (BenchmarkMode::RealTerminal, true, false) => "real-terminal-sync-only",
+            (BenchmarkMode::RealTerminal, true, true) => "real-terminal-full",
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct BenchmarkCounterState {
+    terminal_canvas_paints: AtomicU64,
+    window_paints: AtomicU64,
+    model_updates: AtomicU64,
+    row_cache_rebuilds: AtomicU64,
+    cursor_only_invalidations: AtomicU64,
+    window_invalidations: AtomicU64,
+    snapshot_applications: AtomicU64,
+    delta_applications: AtomicU64,
+    ipc_delta_requests: AtomicU64,
+    ipc_delta_responses: AtomicU64,
+    ipc_ui_notifications: AtomicU64,
+    ui_pump_wakes: AtomicU64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct BenchmarkCounters(Option<Arc<BenchmarkCounterState>>);
+
+impl BenchmarkCounters {
+    fn enabled() -> Self {
+        Self(Some(Arc::new(BenchmarkCounterState::default())))
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.0.is_some()
+    }
+
+    fn inc(&self, counter: &AtomicU64) {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn add(&self, counter: &AtomicU64, value: u64) {
+        counter.fetch_add(value, Ordering::Relaxed);
+    }
+
+    fn terminal_canvas_paint(&self) {
+        if let Some(state) = &self.0 {
+            self.inc(&state.terminal_canvas_paints);
+        }
+    }
+
+    fn window_paint(&self) {
+        if let Some(state) = &self.0 {
+            self.inc(&state.window_paints);
+        }
+    }
+
+    fn model_update(&self) {
+        if let Some(state) = &self.0 {
+            self.inc(&state.model_updates);
+        }
+    }
+
+    fn row_cache_rebuilds(&self, rows: usize) {
+        if let Some(state) = &self.0 {
+            self.add(&state.row_cache_rebuilds, rows as u64);
+        }
+    }
+
+    fn cursor_only_invalidation(&self) {
+        if let Some(state) = &self.0 {
+            self.inc(&state.cursor_only_invalidations);
+        }
+    }
+
+    fn window_invalidation(&self) {
+        if let Some(state) = &self.0 {
+            self.inc(&state.window_invalidations);
+        }
+    }
+
+    fn snapshot_application(&self) {
+        if let Some(state) = &self.0 {
+            self.inc(&state.snapshot_applications);
+        }
+    }
+
+    fn delta_application(&self) {
+        if let Some(state) = &self.0 {
+            self.inc(&state.delta_applications);
+        }
+    }
+
+    fn ipc_delta_request(&self) {
+        if let Some(state) = &self.0 {
+            self.inc(&state.ipc_delta_requests);
+        }
+    }
+
+    fn ipc_delta_response(&self) {
+        if let Some(state) = &self.0 {
+            self.inc(&state.ipc_delta_responses);
+        }
+    }
+
+    fn ipc_ui_notification(&self) {
+        if let Some(state) = &self.0 {
+            self.inc(&state.ipc_ui_notifications);
+        }
+    }
+
+    fn ui_pump_wake(&self) {
+        if let Some(state) = &self.0 {
+            self.inc(&state.ui_pump_wakes);
+        }
+    }
+
+    fn print_report(&self, scenario: &str, elapsed: Duration) {
+        let Some(state) = &self.0 else {
+            return;
+        };
+        let seconds = elapsed.as_secs_f64().max(f64::EPSILON);
+        let value = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        eprintln!(
+            "TERMSTEAD_BENCHMARK_METRICS scenario={scenario} elapsed_s={seconds:.3} terminal_canvas_paints={} window_paints={} model_updates={} row_cache_rebuilds={} cursor_only_invalidations={} window_invalidations={} snapshot_applications={} delta_applications={} ipc_delta_requests={} ipc_delta_responses={} ipc_ui_notifications={} ui_pump_wakes={} terminal_canvas_paints_per_s={:.3} row_cache_rebuilds_per_s={:.3} model_updates_per_s={:.3} ipc_delta_requests_per_s={:.3} ipc_delta_responses_per_s={:.3}",
+            value(&state.terminal_canvas_paints),
+            value(&state.window_paints),
+            value(&state.model_updates),
+            value(&state.row_cache_rebuilds),
+            value(&state.cursor_only_invalidations),
+            value(&state.window_invalidations),
+            value(&state.snapshot_applications),
+            value(&state.delta_applications),
+            value(&state.ipc_delta_requests),
+            value(&state.ipc_delta_responses),
+            value(&state.ipc_ui_notifications),
+            value(&state.ui_pump_wakes),
+            value(&state.terminal_canvas_paints) as f64 / seconds,
+            value(&state.row_cache_rebuilds) as f64 / seconds,
+            value(&state.model_updates) as f64 / seconds,
+            value(&state.ipc_delta_requests) as f64 / seconds,
+            value(&state.ipc_delta_responses) as f64 / seconds,
+        );
+    }
+}
 
 /// Start the minimal production terminal client.
 pub fn run() -> Result<(), String> {
@@ -72,6 +270,25 @@ pub struct AppArgs {
     /// not invoked by this bounded probe; see `clipboard_test`.
     #[arg(long)]
     pub clipboard_test: bool,
+    /// Benchmark-only empty GPUI window; never used by normal product startup.
+    #[arg(long, hide = true)]
+    pub benchmark_empty_window: bool,
+    /// Benchmark-only static 80x24 terminal; no daemon or IPC is started.
+    #[arg(long, hide = true)]
+    pub benchmark_static_terminal: bool,
+    /// Benchmark-only instrumentation for paint, model, timer, and IPC counters.
+    #[arg(long, hide = true)]
+    pub benchmark_instrumentation: bool,
+    /// Benchmark-only real-terminal mode switch that disables delta polling.
+    #[arg(long, hide = true)]
+    pub benchmark_disable_sync: bool,
+    /// Benchmark-only switch that disables cursor blink scheduling.
+    #[arg(long, hide = true)]
+    pub benchmark_disable_cursor_blink: bool,
+
+    /// Benchmark-only switch that marks the authoritative initial cursor as blinking.
+    #[arg(long, hide = true)]
+    pub benchmark_force_cursor_blink: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -109,10 +326,26 @@ struct WorkerHandle {
     commands: SyncSender<WorkerCommand>,
     updates: Arc<Mutex<Option<Receiver<WorkerUpdate>>>>,
     join_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
+    disabled: bool,
 }
 
 impl WorkerHandle {
-    fn start(args: &AppArgs) -> Result<(Self, FullSnapshot), String> {
+    fn disabled() -> Self {
+        let (commands, _receiver) = mpsc::sync_channel(1);
+        let (_updates, update_receiver) = mpsc::sync_channel(1);
+        Self {
+            commands,
+            updates: Arc::new(Mutex::new(Some(update_receiver))),
+            join_handle: Arc::new(Mutex::new(None)),
+            disabled: true,
+        }
+    }
+
+    fn start(
+        args: &AppArgs,
+        sync_enabled: bool,
+        counters: BenchmarkCounters,
+    ) -> Result<(Self, FullSnapshot), String> {
         let (command_sender, command_receiver) = mpsc::sync_channel(128);
         let (update_sender, update_receiver) = mpsc::sync_channel(32);
         let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
@@ -128,6 +361,8 @@ impl WorkerHandle {
                         snapshot.revision,
                         command_receiver,
                         update_sender,
+                        sync_enabled,
+                        counters,
                     );
                 }
                 Err(error) => {
@@ -152,12 +387,16 @@ impl WorkerHandle {
                 commands: command_sender,
                 updates: Arc::new(Mutex::new(Some(update_receiver))),
                 join_handle: Arc::new(Mutex::new(Some(join_handle))),
+                disabled: false,
             },
             snapshot,
         ))
     }
 
     fn send(&self, command: WorkerCommand) -> bool {
+        if self.disabled {
+            return true;
+        }
         if let WorkerCommand::Mouse(input) = &command {
             if input.kind == MouseEventKind::Move {
                 return match self.commands.try_send(command) {
@@ -332,13 +571,15 @@ fn worker_loop(
     initial_revision: Revision,
     commands: Receiver<WorkerCommand>,
     updates: SyncSender<WorkerUpdate>,
+    sync_enabled: bool,
+    counters: BenchmarkCounters,
 ) {
     let mut acknowledged_revision = initial_revision;
     let mut in_flight_revision = initial_revision;
     let mut awaiting_acknowledgement = false;
     let mut quit = false;
     while !quit {
-        let timeout = if awaiting_acknowledgement {
+        let timeout = if !sync_enabled || awaiting_acknowledgement {
             IPC_IDLE_POLL_INTERVAL
         } else {
             Duration::from_millis(1)
@@ -378,8 +619,13 @@ fn worker_loop(
             Err(RecvTimeoutError::Disconnected) => quit = true,
         }
 
-        if !quit && !awaiting_acknowledgement {
-            match request_deltas(&mut client, binding, acknowledged_revision) {
+        if sync_enabled && !quit && !awaiting_acknowledgement {
+            counters.ipc_delta_request();
+            let delta_result = request_deltas(&mut client, binding, acknowledged_revision);
+            if delta_result.is_ok() {
+                counters.ipc_delta_response();
+            }
+            match delta_result {
                 Ok(WorkerUpdate::Deltas {
                     deltas,
                     current_revision,
@@ -656,6 +902,8 @@ struct TermsteadView {
     model: TerminalModel,
     renderer: TerminalRenderer,
     worker: WorkerHandle,
+    counters: BenchmarkCounters,
+    cursor_blink_enabled: bool,
     focus: FocusHandle,
     ime: ImeState,
     locks: KeyModifierSample,
@@ -676,6 +924,7 @@ impl TermsteadView {
         snapshot: FullSnapshot,
         worker: WorkerHandle,
         args: &AppArgs,
+        benchmark: BenchmarkConfig,
         started: Instant,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -690,6 +939,8 @@ impl TermsteadView {
                 ..Default::default()
             }),
             worker,
+            counters: benchmark.counters,
+            cursor_blink_enabled: benchmark.cursor_blink_enabled,
             focus,
             ime: ImeState::default(),
             locks: KeyModifierSample::default(),
@@ -712,18 +963,34 @@ impl TermsteadView {
         });
         view._subscriptions.extend([focus_in, blur]);
         view.focus.focus(window);
+        view.counters.snapshot_application();
+        view.counters.model_update();
+        if view.counters.is_enabled() {
+            eprintln!(
+                "TERMSTEAD_INITIAL_CURSOR row={} column={} shape={} visible={} blinking={}",
+                view.model.cursor().row,
+                view.model.cursor().column,
+                view.model.cursor().shape,
+                view.model.cursor().visible,
+                view.model.cursor().blinking,
+            );
+        }
         view.worker
             .send(WorkerCommand::Acknowledge(view.model.revision()));
         Ok(view)
     }
 
     fn pump(&mut self, cx: &mut Context<Self>) -> Duration {
+        self.counters.ui_pump_wake();
         let mut changed = false;
         let mut active = false;
         for update in self.worker.drain() {
+            self.counters.ipc_ui_notification();
             match update {
                 WorkerUpdate::Snapshot(snapshot) => match self.model.replace_snapshot(snapshot) {
                     Ok(()) => {
+                        self.counters.snapshot_application();
+                        self.counters.model_update();
                         changed = true;
                         active = true;
                         self.status = None;
@@ -743,6 +1010,8 @@ impl TermsteadView {
                         let apply_started = Instant::now();
                         match self.model.apply_delta(delta) {
                             Ok(report) => {
+                                self.counters.delta_application();
+                                self.counters.model_update();
                                 changed = true;
                                 active = true;
                                 eprintln!(
@@ -789,9 +1058,13 @@ impl TermsteadView {
                 }
             }
         }
-        if self.model.cursor().blinking && self.last_blink.elapsed() >= CURSOR_BLINK_INTERVAL {
+        if self.cursor_blink_enabled
+            && self.model.cursor().blinking
+            && self.last_blink.elapsed() >= CURSOR_BLINK_INTERVAL
+        {
             self.renderer.toggle_cursor_phase();
             self.last_blink = Instant::now();
+            self.counters.cursor_only_invalidation();
             changed = true;
             active = true;
         }
@@ -799,6 +1072,7 @@ impl TermsteadView {
         let resize_sent = self.flush_resize();
         active |= resize_pending || resize_sent || self.pending_resize.is_some();
         if changed {
+            self.counters.window_invalidation();
             cx.notify();
         }
         pump_interval(active)
@@ -1125,7 +1399,9 @@ impl Render for TermsteadView {
             move |bounds, (), window, cx| {
                 entity.update(cx, |view, cx| {
                     view.last_bounds = Some(bounds);
+                    view.counters.terminal_canvas_paint();
                     let stats = view.renderer.paint(bounds, &mut view.model, window, &mut *cx);
+                    view.counters.row_cache_rebuilds(stats.rows_rebuilt);
                     if !view.startup_reported {
                         view.startup_reported = true;
                         eprintln!(
@@ -1281,11 +1557,152 @@ impl gpui::EntityInputHandler for TermsteadView {
     }
 }
 
+struct EmptyBenchmarkView {
+    started: Instant,
+    reported: bool,
+    counters: BenchmarkCounters,
+}
+
+impl Render for EmptyBenchmarkView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        self.counters.window_paint();
+        if !self.reported {
+            self.reported = true;
+            eprintln!(
+                "TERMSTEAD_BENCHMARK_READY_MS={:.3}",
+                self.started.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        div().size_full().bg(rgb(0x0f141a))
+    }
+}
+
+fn static_benchmark_snapshot() -> FullSnapshot {
+    let size = GridSize {
+        columns: GridSize::DEFAULT_COLUMNS,
+        rows: GridSize::DEFAULT_ROWS,
+        cell_width_px: 8,
+        cell_height_px: 16,
+    };
+    let mut rows =
+        vec![vec![benchmark_blank_cell(); usize::from(size.columns)]; usize::from(size.rows)];
+    let mut column = 0;
+    benchmark_write_ascii(
+        &mut rows,
+        0,
+        &mut column,
+        "Termstead GPUI static terminal benchmark",
+    );
+    column = 0;
+    benchmark_write_ascii(&mut rows, 1, &mut column, "80x24 fallback: ");
+    for character in ['界', '日', '本'] {
+        benchmark_write_wide(&mut rows, 1, &mut column, character);
+    }
+    benchmark_write_ascii(&mut rows, 1, &mut column, " emoji: ");
+    for character in ['😀', '🚀'] {
+        benchmark_write_wide(&mut rows, 1, &mut column, character);
+    }
+    column = 0;
+    benchmark_write_ascii(&mut rows, 2, &mut column, "combining: ");
+    benchmark_write_cell(&mut rows, 2, &mut column, 'e', vec!['\u{301}'], 1);
+    benchmark_write_ascii(&mut rows, 2, &mut column, " box: ┌─┬┐│┼└─┴┘");
+    column = 0;
+    benchmark_write_ascii(&mut rows, 3, &mut column, "symbols: ★ → λ ⚙  Powerline: ");
+    benchmark_write_ascii(&mut rows, 3, &mut column, "");
+    FullSnapshot {
+        session_id: SessionId::new(),
+        revision: Revision(1),
+        size,
+        title: "Termstead benchmark".to_owned(),
+        display_offset: 0,
+        cursor: CursorWire {
+            row: 0,
+            column: 0,
+            shape: 0,
+            visible: true,
+            blinking: false,
+        },
+        rows,
+    }
+}
+
+fn benchmark_blank_cell() -> CellWire {
+    CellWire {
+        base: ' ',
+        zero_width: Vec::new(),
+        fg: ColorWire::Default,
+        bg: ColorWire::Default,
+        underline_color: None,
+        attrs: 0,
+        width: 1,
+        hyperlink: None,
+    }
+}
+
+fn benchmark_write_ascii(rows: &mut [Vec<CellWire>], row: usize, column: &mut usize, text: &str) {
+    for character in text.chars() {
+        benchmark_write_cell(rows, row, column, character, Vec::new(), 1);
+    }
+}
+
+fn benchmark_write_wide(
+    rows: &mut [Vec<CellWire>],
+    row: usize,
+    column: &mut usize,
+    character: char,
+) {
+    benchmark_write_cell(rows, row, column, character, Vec::new(), 2);
+}
+
+fn benchmark_write_cell(
+    rows: &mut [Vec<CellWire>],
+    row: usize,
+    column: &mut usize,
+    base: char,
+    zero_width: Vec<char>,
+    width: u8,
+) {
+    assert!(*column < rows[row].len());
+    rows[row][*column] = CellWire {
+        base,
+        zero_width,
+        fg: ColorWire::Default,
+        bg: ColorWire::Default,
+        underline_color: None,
+        attrs: 0,
+        width,
+        hyperlink: None,
+    };
+    *column += 1;
+    if width == 2 {
+        assert!(*column < rows[row].len());
+        let mut continuation = benchmark_blank_cell();
+        continuation.width = 0;
+        rows[row][*column] = continuation;
+        *column += 1;
+    }
+}
+
 /// Run the app after the synchronous worker handshake. Socket reads never run
 /// on the GPUI event thread after the window is created.
 fn run_with_args(args: AppArgs) -> Result<(), String> {
+    let benchmark = BenchmarkConfig::from_args(&args)?;
+    if benchmark.mode == BenchmarkMode::EmptyWindow {
+        return run_empty_benchmark(&args, benchmark.counters);
+    }
+
     let started = Instant::now();
-    let (worker, snapshot) = WorkerHandle::start(&args)?;
+    let (worker, mut snapshot) = if benchmark.mode == BenchmarkMode::StaticTerminal {
+        (WorkerHandle::disabled(), static_benchmark_snapshot())
+    } else {
+        WorkerHandle::start(&args, benchmark.sync_enabled, benchmark.counters.clone())?
+    };
+    if args.benchmark_force_cursor_blink {
+        snapshot.cursor.blinking = true;
+        eprintln!("TERMSTEAD_BENCHMARK_CURSOR_OVERRIDE blinking=true");
+    }
+    let report_counters = benchmark.counters.clone();
+    let scenario_name = benchmark.scenario_name();
     let shutdown_worker = worker.clone();
     if let Err(error) = TerminalModel::from_snapshot(snapshot.clone()) {
         shutdown_worker.shutdown();
@@ -1312,6 +1729,7 @@ fn run_with_args(args: AppArgs) -> Result<(), String> {
                         window_snapshot,
                         window_worker,
                         &window_args,
+                        benchmark,
                         started,
                         window,
                         cx,
@@ -1362,6 +1780,46 @@ fn run_with_args(args: AppArgs) -> Result<(), String> {
         cx.activate(true);
     });
     shutdown_worker.shutdown();
+    report_counters.print_report(scenario_name, started.elapsed());
+    Ok(())
+}
+
+fn run_empty_benchmark(args: &AppArgs, counters: BenchmarkCounters) -> Result<(), String> {
+    let started = Instant::now();
+    let exit_after = args.exit_after_ms.map(Duration::from_millis);
+    let report_counters = counters.clone();
+    Application::new().run(move |cx: &mut App| {
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(960.0), px(480.0)),
+                    cx,
+                ))),
+                ..Default::default()
+            },
+            move |window, cx| {
+                window.set_app_id("com.termstead.Termstead");
+                let view = cx.new(|_| EmptyBenchmarkView {
+                    started,
+                    reported: false,
+                    counters: counters.clone(),
+                });
+                if let Some(exit_after) = exit_after {
+                    window
+                        .spawn(cx, async move |cx| {
+                            Timer::after(exit_after).await;
+                            let _ = cx.update(|_, cx| cx.quit());
+                        })
+                        .detach();
+                }
+                view
+            },
+        )
+        .expect("open benchmark window");
+        cx.activate(true);
+    });
+    report_counters.print_report("empty-window", started.elapsed());
     Ok(())
 }
 
@@ -1492,6 +1950,7 @@ mod tests {
             commands,
             updates: Arc::new(Mutex::new(Some(mpsc::channel().1))),
             join_handle: Arc::new(Mutex::new(None)),
+            disabled: false,
         };
         let first = MouseInput {
             kind: MouseEventKind::Move,
@@ -1532,6 +1991,7 @@ mod tests {
             commands,
             updates: Arc::new(Mutex::new(Some(update_receiver))),
             join_handle: Arc::new(Mutex::new(Some(join_handle))),
+            disabled: false,
         };
 
         handle.shutdown();
