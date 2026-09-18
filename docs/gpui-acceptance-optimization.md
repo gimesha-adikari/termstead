@@ -240,7 +240,7 @@ After the correction, Cargo feature graphs and release builds produced:
 | --- | --- | ---: |
 | `--no-default-features --features wayland` | GPUI `wayland`; no GPUI `x11` | 24,310,328 bytes |
 | `--no-default-features --features x11` | GPUI `x11`; no GPUI `wayland` | 23,747,472 bytes |
-| `--no-default-features --features 'wayland x11'` | both explicitly enabled | 26,118,928 bytes |
+| `--no-default-features --features 'wayland x11'` | both explicitly enabled | 26,118,672 bytes |
 
 The corresponding feature graphs contain the expected backend crates: the
 Wayland-only graph has `wayland-client` and no `x11rb`, the X11-only graph has
