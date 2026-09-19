@@ -15,6 +15,9 @@ members = [
 ]
 resolver = "2"
 
+[patch.crates-io]
+gpui = { path = "third_party/gpui-0.2.2-termstead" }
+
 [workspace.package]
 version = "0.1.0"
 edition = "2024"

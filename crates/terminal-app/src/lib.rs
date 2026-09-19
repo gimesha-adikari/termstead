@@ -78,7 +78,9 @@ impl BenchmarkConfig {
             || args.benchmark_static_terminal
             || args.benchmark_disable_sync
             || args.benchmark_disable_cursor_blink
-            || args.benchmark_force_cursor_blink;
+            || args.benchmark_force_cursor_blink
+            || args.benchmark_measure_after_ms.is_some()
+            || args.benchmark_rapid_resize;
         Ok(Self {
             mode,
             sync_enabled: !args.benchmark_disable_sync && mode != BenchmarkMode::StaticTerminal,
@@ -90,7 +92,10 @@ impl BenchmarkConfig {
         })
     }
 
-    fn scenario_name(&self) -> &'static str {
+    fn scenario_name(&self, rapid_resize: bool) -> &'static str {
+        if rapid_resize {
+            return "real-terminal-rapid-resize";
+        }
         match (self.mode, self.sync_enabled, self.cursor_blink_enabled) {
             (BenchmarkMode::EmptyWindow, _, _) => "empty-window",
             (BenchmarkMode::StaticTerminal, _, _) => "static-terminal",
@@ -116,6 +121,61 @@ struct BenchmarkCounterState {
     ipc_delta_responses: AtomicU64,
     ipc_ui_notifications: AtomicU64,
     ui_pump_wakes: AtomicU64,
+    measurement_baseline: Mutex<Option<BenchmarkCounterSnapshot>>,
+    measurement_started_at: Mutex<Option<Instant>>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct BenchmarkCounterSnapshot {
+    terminal_canvas_paints: u64,
+    window_paints: u64,
+    model_updates: u64,
+    row_cache_rebuilds: u64,
+    cursor_only_invalidations: u64,
+    window_invalidations: u64,
+    snapshot_applications: u64,
+    delta_applications: u64,
+    ipc_delta_requests: u64,
+    ipc_delta_responses: u64,
+    ipc_ui_notifications: u64,
+    ui_pump_wakes: u64,
+}
+
+impl BenchmarkCounterSnapshot {
+    fn saturating_sub(self, baseline: Self) -> Self {
+        Self {
+            terminal_canvas_paints: self
+                .terminal_canvas_paints
+                .saturating_sub(baseline.terminal_canvas_paints),
+            window_paints: self.window_paints.saturating_sub(baseline.window_paints),
+            model_updates: self.model_updates.saturating_sub(baseline.model_updates),
+            row_cache_rebuilds: self
+                .row_cache_rebuilds
+                .saturating_sub(baseline.row_cache_rebuilds),
+            cursor_only_invalidations: self
+                .cursor_only_invalidations
+                .saturating_sub(baseline.cursor_only_invalidations),
+            window_invalidations: self
+                .window_invalidations
+                .saturating_sub(baseline.window_invalidations),
+            snapshot_applications: self
+                .snapshot_applications
+                .saturating_sub(baseline.snapshot_applications),
+            delta_applications: self
+                .delta_applications
+                .saturating_sub(baseline.delta_applications),
+            ipc_delta_requests: self
+                .ipc_delta_requests
+                .saturating_sub(baseline.ipc_delta_requests),
+            ipc_delta_responses: self
+                .ipc_delta_responses
+                .saturating_sub(baseline.ipc_delta_responses),
+            ipc_ui_notifications: self
+                .ipc_ui_notifications
+                .saturating_sub(baseline.ipc_ui_notifications),
+            ui_pump_wakes: self.ui_pump_wakes.saturating_sub(baseline.ui_pump_wakes),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -210,32 +270,86 @@ impl BenchmarkCounters {
         }
     }
 
+    fn begin_measurement(&self) {
+        let Some(state) = &self.0 else {
+            return;
+        };
+        let snapshot = state.snapshot();
+        *state
+            .measurement_baseline
+            .lock()
+            .expect("benchmark counter baseline mutex poisoned") = Some(snapshot);
+        *state
+            .measurement_started_at
+            .lock()
+            .expect("benchmark counter start mutex poisoned") = Some(Instant::now());
+        eprintln!("TERMSTEAD_BENCHMARK_MEASUREMENT_START");
+    }
+
     fn print_report(&self, scenario: &str, elapsed: Duration) {
         let Some(state) = &self.0 else {
             return;
         };
-        let seconds = elapsed.as_secs_f64().max(f64::EPSILON);
-        let value = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        let baseline = state
+            .measurement_baseline
+            .lock()
+            .expect("benchmark counter baseline mutex poisoned")
+            .as_ref()
+            .copied();
+        let scope = if baseline.is_some() {
+            "measurement"
+        } else {
+            "lifetime"
+        };
+        let values = state
+            .snapshot()
+            .saturating_sub(baseline.unwrap_or_default());
+        let measured_elapsed = state
+            .measurement_started_at
+            .lock()
+            .expect("benchmark counter start mutex poisoned")
+            .map(|started| started.elapsed())
+            .unwrap_or(elapsed);
+        let seconds = measured_elapsed.as_secs_f64().max(f64::EPSILON);
         eprintln!(
-            "TERMSTEAD_BENCHMARK_METRICS scenario={scenario} elapsed_s={seconds:.3} terminal_canvas_paints={} window_paints={} model_updates={} row_cache_rebuilds={} cursor_only_invalidations={} window_invalidations={} snapshot_applications={} delta_applications={} ipc_delta_requests={} ipc_delta_responses={} ipc_ui_notifications={} ui_pump_wakes={} terminal_canvas_paints_per_s={:.3} row_cache_rebuilds_per_s={:.3} model_updates_per_s={:.3} ipc_delta_requests_per_s={:.3} ipc_delta_responses_per_s={:.3}",
-            value(&state.terminal_canvas_paints),
-            value(&state.window_paints),
-            value(&state.model_updates),
-            value(&state.row_cache_rebuilds),
-            value(&state.cursor_only_invalidations),
-            value(&state.window_invalidations),
-            value(&state.snapshot_applications),
-            value(&state.delta_applications),
-            value(&state.ipc_delta_requests),
-            value(&state.ipc_delta_responses),
-            value(&state.ipc_ui_notifications),
-            value(&state.ui_pump_wakes),
-            value(&state.terminal_canvas_paints) as f64 / seconds,
-            value(&state.row_cache_rebuilds) as f64 / seconds,
-            value(&state.model_updates) as f64 / seconds,
-            value(&state.ipc_delta_requests) as f64 / seconds,
-            value(&state.ipc_delta_responses) as f64 / seconds,
+            "TERMSTEAD_BENCHMARK_METRICS scope={scope} scenario={scenario} elapsed_s={seconds:.3} terminal_canvas_paints={} window_paints={} model_updates={} row_cache_rebuilds={} cursor_only_invalidations={} window_invalidations={} snapshot_applications={} delta_applications={} ipc_delta_requests={} ipc_delta_responses={} ipc_ui_notifications={} ui_pump_wakes={} terminal_canvas_paints_per_s={:.3} row_cache_rebuilds_per_s={:.3} model_updates_per_s={:.3} ipc_delta_requests_per_s={:.3} ipc_delta_responses_per_s={:.3}",
+            values.terminal_canvas_paints,
+            values.window_paints,
+            values.model_updates,
+            values.row_cache_rebuilds,
+            values.cursor_only_invalidations,
+            values.window_invalidations,
+            values.snapshot_applications,
+            values.delta_applications,
+            values.ipc_delta_requests,
+            values.ipc_delta_responses,
+            values.ipc_ui_notifications,
+            values.ui_pump_wakes,
+            values.terminal_canvas_paints as f64 / seconds,
+            values.row_cache_rebuilds as f64 / seconds,
+            values.model_updates as f64 / seconds,
+            values.ipc_delta_requests as f64 / seconds,
+            values.ipc_delta_responses as f64 / seconds,
         );
+    }
+}
+
+impl BenchmarkCounterState {
+    fn snapshot(&self) -> BenchmarkCounterSnapshot {
+        BenchmarkCounterSnapshot {
+            terminal_canvas_paints: self.terminal_canvas_paints.load(Ordering::Relaxed),
+            window_paints: self.window_paints.load(Ordering::Relaxed),
+            model_updates: self.model_updates.load(Ordering::Relaxed),
+            row_cache_rebuilds: self.row_cache_rebuilds.load(Ordering::Relaxed),
+            cursor_only_invalidations: self.cursor_only_invalidations.load(Ordering::Relaxed),
+            window_invalidations: self.window_invalidations.load(Ordering::Relaxed),
+            snapshot_applications: self.snapshot_applications.load(Ordering::Relaxed),
+            delta_applications: self.delta_applications.load(Ordering::Relaxed),
+            ipc_delta_requests: self.ipc_delta_requests.load(Ordering::Relaxed),
+            ipc_delta_responses: self.ipc_delta_responses.load(Ordering::Relaxed),
+            ipc_ui_notifications: self.ipc_ui_notifications.load(Ordering::Relaxed),
+            ui_pump_wakes: self.ui_pump_wakes.load(Ordering::Relaxed),
+        }
     }
 }
 
@@ -289,6 +403,12 @@ pub struct AppArgs {
     /// Benchmark-only switch that marks the authoritative initial cursor as blinking.
     #[arg(long, hide = true)]
     pub benchmark_force_cursor_blink: bool,
+    /// Benchmark-only delay before logical and GPUI frame counters are reset.
+    #[arg(long, hide = true)]
+    pub benchmark_measure_after_ms: Option<u64>,
+    /// Benchmark-only bounded sequence of 100 programmatic window resizes.
+    #[arg(long, hide = true)]
+    pub benchmark_rapid_resize: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1702,13 +1822,15 @@ fn run_with_args(args: AppArgs) -> Result<(), String> {
         eprintln!("TERMSTEAD_BENCHMARK_CURSOR_OVERRIDE blinking=true");
     }
     let report_counters = benchmark.counters.clone();
-    let scenario_name = benchmark.scenario_name();
+    let scenario_name = benchmark.scenario_name(args.benchmark_rapid_resize);
     let shutdown_worker = worker.clone();
     if let Err(error) = TerminalModel::from_snapshot(snapshot.clone()) {
         shutdown_worker.shutdown();
         return Err(error.to_string());
     }
     let exit_after = args.exit_after_ms.map(Duration::from_millis);
+    let measurement_after = args.benchmark_measure_after_ms.map(Duration::from_millis);
+    let measurement_counters = benchmark.counters.clone();
     Application::new().run(move |cx: &mut App| {
         let window_args = args.clone();
         let window_worker = worker.clone();
@@ -1736,6 +1858,39 @@ fn run_with_args(args: AppArgs) -> Result<(), String> {
                     )
                     .expect("validated initial terminal snapshot")
                 });
+                if let Some(measure_after) = measurement_after {
+                    let measurement_counters = measurement_counters.clone();
+                    window
+                        .spawn(cx, async move |cx| {
+                            Timer::after(measure_after).await;
+                            let _ = cx.update(|_, _| {});
+                            measurement_counters.begin_measurement();
+                        })
+                        .detach();
+                }
+                if window_args.benchmark_rapid_resize {
+                    window
+                        .spawn(cx, async move |cx| {
+                            let mut final_size = size(px(960.0), px(480.0));
+                            for index in 0..100 {
+                                final_size = size(
+                                    px(720.0 + (index % 11) as f32 * 17.0),
+                                    px(360.0 + (index % 7) as f32 * 13.0),
+                                );
+                                let _ = cx.update(|window, _| window.resize(final_size));
+                                Timer::after(Duration::from_millis(5)).await;
+                            }
+                            Timer::after(Duration::from_millis(100)).await;
+                            let _ = cx.update(|window, _| {
+                                eprintln!(
+                                    "TERMSTEAD_RAPID_RESIZE count=100 requested_final={:?} actual_bounds={:?}",
+                                    final_size,
+                                    window.inner_window_bounds(),
+                                );
+                            });
+                        })
+                        .detach();
+                }
                 if window_args.clipboard_test {
                     eprintln!("TERMSTEAD_CLIPBOARD_TEST scheduled");
                     let clipboard_entity = entity.clone();
@@ -1787,6 +1942,8 @@ fn run_with_args(args: AppArgs) -> Result<(), String> {
 fn run_empty_benchmark(args: &AppArgs, counters: BenchmarkCounters) -> Result<(), String> {
     let started = Instant::now();
     let exit_after = args.exit_after_ms.map(Duration::from_millis);
+    let measurement_after = args.benchmark_measure_after_ms.map(Duration::from_millis);
+    let measurement_counters = counters.clone();
     let report_counters = counters.clone();
     Application::new().run(move |cx: &mut App| {
         cx.open_window(
@@ -1805,6 +1962,16 @@ fn run_empty_benchmark(args: &AppArgs, counters: BenchmarkCounters) -> Result<()
                     reported: false,
                     counters: counters.clone(),
                 });
+                if let Some(measure_after) = measurement_after {
+                    let measurement_counters = measurement_counters.clone();
+                    window
+                        .spawn(cx, async move |cx| {
+                            Timer::after(measure_after).await;
+                            let _ = cx.update(|_, _| {});
+                            measurement_counters.begin_measurement();
+                        })
+                        .detach();
+                }
                 if let Some(exit_after) = exit_after {
                     window
                         .spawn(cx, async move |cx| {
