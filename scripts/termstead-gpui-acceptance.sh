@@ -8,9 +8,9 @@ set -euo pipefail
 # earlier short samples. Set TERMSTEAD_ACCEPTANCE_KEEP=1 to retain raw files.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP_BIN="${ROOT_DIR}/target/release/termstead"
-DAEMON_BIN="${ROOT_DIR}/target/release/terminald"
-TERMCTL_BIN="${ROOT_DIR}/target/release/termctl"
+APP_BIN="${TERMSTEAD_ACCEPTANCE_APP_BIN:-${ROOT_DIR}/target/release/termstead}"
+DAEMON_BIN="${TERMSTEAD_ACCEPTANCE_DAEMON_BIN:-${ROOT_DIR}/target/release/terminald}"
+TERMCTL_BIN="${TERMSTEAD_ACCEPTANCE_TERMCTL_BIN:-${ROOT_DIR}/target/release/termctl}"
 CLK_TCK="$(getconf CLK_TCK)"
 WARMUP_SECONDS="${TERMSTEAD_ACCEPTANCE_WARMUP_SECONDS:-2}"
 DURATION_SECONDS="${TERMSTEAD_ACCEPTANCE_DURATION_SECONDS:-30}"
@@ -211,11 +211,11 @@ sample_runtime() {
             flags="${flags} --benchmark-force-cursor-blink"
         fi
         # shellcheck disable=SC2086
-        "${APP_BIN}" --socket "${socket_path}" --session "${session}" ${flags} \
+        GPUI_FRAME_LOOP_METRICS=1 "${APP_BIN}" --socket "${socket_path}" --session "${session}" ${flags} \
             --exit-after-ms "${EXIT_AFTER_MS}" >"${log_file}" 2>&1 &
     else
         # shellcheck disable=SC2086
-        "${APP_BIN}" ${flags} --exit-after-ms "${EXIT_AFTER_MS}" >"${log_file}" 2>&1 &
+        GPUI_FRAME_LOOP_METRICS=1 "${APP_BIN}" ${flags} --exit-after-ms "${EXIT_AFTER_MS}" >"${log_file}" 2>&1 &
     fi
     app_pid=$!
 
@@ -346,16 +346,56 @@ sample_runtime() {
     if rg -q 'TERMSTEAD_BENCHMARK_METRICS' "${log_file}"; then
         rg 'TERMSTEAD_BENCHMARK_METRICS' "${log_file}"
     fi
+    if rg -q 'GPUI_FRAME_LOOP_METRICS' "${log_file}"; then
+        rg 'GPUI_FRAME_LOOP_METRICS' "${log_file}"
+    fi
 }
 
 require_binaries
 echo "ENV session=${XDG_SESSION_TYPE:-unknown} display=${DISPLAY:-unset} wayland=${WAYLAND_DISPLAY:-unset} clk_tck=${CLK_TCK} warmup_s=${WARMUP_SECONDS} duration_s=${DURATION_SECONDS} sample_interval_s=${SAMPLE_INTERVAL} work_dir=${WORK_DIR}"
 
-sample_runtime empty-window "--benchmark-empty-window --benchmark-instrumentation" 0
-sample_runtime static-terminal "--benchmark-static-terminal --benchmark-instrumentation" 0
-sample_runtime real-terminal-no-sync-no-blink "--benchmark-instrumentation --benchmark-disable-sync --benchmark-disable-cursor-blink" 1
-sample_runtime real-terminal-cursor-only "--benchmark-instrumentation --benchmark-disable-sync" 1
-sample_runtime real-terminal-sync-only "--benchmark-instrumentation --benchmark-disable-cursor-blink" 1
-sample_runtime real-terminal-full "--benchmark-instrumentation" 1
+run_scenario() {
+    case "$1" in
+        empty-window)
+            sample_runtime empty-window "--benchmark-empty-window --benchmark-instrumentation" 0
+            ;;
+        static-terminal)
+            sample_runtime static-terminal "--benchmark-static-terminal --benchmark-instrumentation" 0
+            ;;
+        real-terminal-no-sync-no-blink)
+            sample_runtime real-terminal-no-sync-no-blink "--benchmark-instrumentation --benchmark-disable-sync --benchmark-disable-cursor-blink" 1
+            ;;
+        real-terminal-cursor-only)
+            sample_runtime real-terminal-cursor-only "--benchmark-instrumentation --benchmark-disable-sync" 1
+            ;;
+        real-terminal-sync-only)
+            sample_runtime real-terminal-sync-only "--benchmark-instrumentation --benchmark-disable-cursor-blink" 1
+            ;;
+        real-terminal-full)
+            sample_runtime real-terminal-full "--benchmark-instrumentation" 1
+            ;;
+        *)
+            echo "unknown acceptance scenario: $1" >&2
+            exit 2
+            ;;
+    esac
+}
+
+if [[ -n "${TERMSTEAD_ACCEPTANCE_SCENARIOS:-}" ]]; then
+    read -r -a scenarios <<<"${TERMSTEAD_ACCEPTANCE_SCENARIOS}"
+else
+    scenarios=(
+        empty-window
+        static-terminal
+        real-terminal-no-sync-no-blink
+        real-terminal-cursor-only
+        real-terminal-sync-only
+        real-terminal-full
+    )
+fi
+
+for scenario in "${scenarios[@]}"; do
+    run_scenario "${scenario}"
+done
 
 echo "Completed GPUI acceptance matrix. Raw files are in ${WORK_DIR}."
