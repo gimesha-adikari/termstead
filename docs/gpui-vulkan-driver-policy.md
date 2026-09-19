@@ -1,0 +1,338 @@
+# Termstead Vulkan driver-policy proof
+
+This document records the implementation and host proof for the approved
+portable Vulkan policy. It is intentionally narrower than a product GPU
+selection feature.
+
+```text
+VULKAN POLICY: USER-OPT-IN FILTER
+VULKAN FALLBACK: SYSTEM DEFAULT
+VULKAN FILTER POLICY: PASS WITH FOLLOW-UPS
+VULKAN MEMORY HOLD ITEM: CLOSED FOR OPT-IN FILTERED MODE ONLY
+```
+
+The policy does not choose a GPU, identify a preferred vendor, disable
+software rendering automatically, or set `VK_ICD_FILENAMES`. The normal
+`termstead` launch remains system-default Vulkan discovery.
+
+## Implementation
+
+The advanced CLI options are:
+
+```text
+--vulkan-driver-select <GLOBS>
+--vulkan-driver-disable <GLOBS>
+```
+
+The values are passed unchanged to `VK_LOADER_DRIVERS_SELECT` and
+`VK_LOADER_DRIVERS_DISABLE`. They match Vulkan driver-manifest filenames,
+not marketing names, vendor IDs, device IDs, or PCI IDs. The options are
+independent and can be supplied together. They are not a settings surface.
+
+The startup order is:
+
+```text
+AppArgs::parse()
+    -> resolve existing Vulkan environment and CLI policy
+    -> optional Linux manifest-candidate preflight in the re-exec child
+    -> Unix self re-exec with only the requested loader variables plus a
+       private loop-prevention marker
+    -> WorkerHandle setup
+    -> gpui::Application::new()
+    -> GPUI/Blade/Vulkan initialization
+```
+
+On Unix, `CommandExt::exec` replaces the first process, so the GUI keeps the
+same PID used by the acceptance harness. On non-Unix targets the same binary
+is started as a child and its status is propagated. No process-global
+`set_var` call is used and no environment is mutated after GPUI/platform
+initialization begins.
+
+The private marker is
+`TERMSTEAD_INTERNAL_VULKAN_POLICY_APPLIED`. The child sees the marker,
+validates the candidate set, and proceeds without a second re-exec. The
+marker is not a user configuration option.
+
+The Linux preflight only rejects an explicit select/disable combination when
+the standard manifest directories visible to the process contain no possible
+manifest candidate. It is not a second loader implementation: the loader
+still owns discovery, glob interpretation, ICD loading, and physical-device
+availability. If the preflight cannot observe any standard manifest
+directory, it does not make a portability claim and lets the loader decide.
+
+## Policy outcomes
+
+| Input | Result |
+| --- | --- |
+| no CLI filter, no explicit Vulkan environment | launch normally; loader defaults |
+| select only | self re-exec with exact `VK_LOADER_DRIVERS_SELECT` value |
+| disable only | self re-exec with exact `VK_LOADER_DRIVERS_DISABLE` value |
+| select and disable | self re-exec with both exact values |
+| existing explicit Vulkan environment, no CLI filter | launch normally; preserve it |
+| existing explicit Vulkan environment plus CLI filter | clear conflict error; do not override or combine |
+| re-exec marker present | no second re-exec; continue to GPUI |
+| empty or whitespace-only CLI value | clear validation error before re-exec |
+| no selected manifest candidate | clear validation error before GPUI |
+| re-exec failure | clear OS error and non-zero exit |
+
+The conflict policy is deliberately explicit. A user/admin environment is
+more authoritative than a Termstead convenience option; the user must remove
+the conflicting CLI option or environment variable rather than receive a
+silently combined policy.
+
+## Environment precedence
+
+Termstead checks for the presence, including an explicitly empty value, of:
+
+```text
+VK_DRIVER_FILES
+VK_ICD_FILENAMES
+VK_ADD_DRIVER_FILES
+VK_LOADER_DRIVERS_SELECT
+VK_LOADER_DRIVERS_DISABLE
+VK_LOADER_DEVICE_SELECT
+```
+
+The effective precedence is:
+
+```text
+1. existing user/admin Vulkan driver or device policy
+2. explicit Termstead CLI filter, only when item 1 is absent
+3. normal Vulkan loader discovery
+```
+
+Other environment values, including `VK_LAYER_PATH`,
+`VK_INSTANCE_LAYERS`, Mesa settings, NVIDIA settings, Wayland/X11 session
+variables, and unrelated user variables, are inherited unchanged. Termstead
+does not set `VK_DRIVER_FILES`, `VK_ADD_DRIVER_FILES`, or the deprecated
+`VK_ICD_FILENAMES`. It does not enable `VK_LOADER_DEBUG` during normal use.
+
+The Vulkan loader's own precedence remains authoritative when users supply
+both `VK_DRIVER_FILES` and `VK_ICD_FILENAMES`; the newer variable wins and
+the deprecated value is ignored by the loader. Termstead refuses to add a
+CLI filter in either case.
+
+## Loader verification
+
+The host has:
+
+```text
+libvulkan1: 1.4.341.0-1
+Vulkan instance version: 1.4.341
+```
+
+The official Khronos loader documentation states that:
+
+- `VK_DRIVER_FILES` replaces default manifest discovery and requires loader
+  support built with Vulkan headers 1.3.207 or later;
+- `VK_ADD_DRIVER_FILES` adds manifests to normal discovery;
+- `VK_LOADER_DRIVERS_SELECT` and `VK_LOADER_DRIVERS_DISABLE` filter already
+  discovered manifests and require loader support built with Vulkan headers
+  1.3.234 or later;
+- driver filters compare against manifest filenames, accept comma-delimited
+  values, and use case-insensitive limited glob matching;
+- `VK_ICD_FILENAMES` is the older deprecated spelling; and
+- the loader ignores sensitive driver-file environment overrides for elevated
+  privilege processes.
+
+References: [LoaderDriverInterface](https://github.com/KhronosGroup/Vulkan-Loader/blob/main/docs/LoaderDriverInterface.md),
+[LoaderInterfaceArchitecture](https://github.com/KhronosGroup/Vulkan-Loader/blob/main/docs/LoaderInterfaceArchitecture.md),
+and [LoaderDebugging](https://github.com/KhronosGroup/Vulkan-Loader/blob/main/docs/LoaderDebugging.md).
+
+The host manifest directory `/usr/share/vulkan/icd.d` contained:
+
+```text
+asahi_icd.json
+gfxstream_vk_icd.json
+intel_hasvk_icd.json
+intel_icd.json
+lvp_icd.json
+nouveau_icd.json
+radeon_icd.json
+virtio_icd.json
+```
+
+The acceptance host filter was supplied externally as:
+
+```text
+*intel_icd.json
+```
+
+It matched the observed `/usr/share/vulkan/icd.d/intel_icd.json`. This value
+is absent from Termstead defaults and policy source.
+
+## Adapter and mapping evidence
+
+The Termstead acceptance runs selected the same adapter in default and
+filtered discovery. The host `vulkaninfo --summary` enumerated that hardware
+adapter as:
+
+```text
+GPU: Intel(R) UHD Graphics 630 (CFL GT2)
+device type: PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
+driver: Intel open-source Mesa driver
+driver info: Mesa 26.0.8-1ubuntu0.3
+```
+
+The default application process maps included the Vulkan loader,
+`libvulkan_intel.so`, `libvulkan_lvp.so`, `libvulkan_nouveau.so`, and
+`libLLVM.so.21.1`. The filtered application process mapped the loader,
+`libvulkan_intel.so`, and common display/DRM libraries, but did not map
+`libvulkan_lvp.so`, `libvulkan_nouveau.so`, or `libLLVM.so.21.1`.
+
+Matching `strace -f -e trace=openat,openat2` evidence showed default opens for
+Intel, nouveau, lavapipe, and LLVM, while the filtered run opened only
+`libvulkan_intel.so` among the compared ICD/LLVM libraries. Loader debug output
+reported nonmatching manifests as ignored by `VK_LOADER_DRIVERS_SELECT`.
+
+`readelf -d`/`ldd` showed no LLVM dependency for the selected Intel ICD, while
+`libvulkan_lvp.so` directly required `libLLVM.so.21.1`. This is a causal
+loader/driver mapping explanation for the RSS reduction; it is not an
+automatic Termstead hardware policy.
+
+## Feature matrix and smoke
+
+The exact release feature builds completed successfully:
+
+| build | release binary bytes | resolved GPUI backend features | runtime smoke |
+| --- | ---: | --- | --- |
+| `--no-default-features --features wayland` | 24,387,200 | `wayland` only; no GPUI `x11` feature | PASS under Wayland |
+| `--no-default-features --features x11` | 23,819,840 | `x11` only; no GPUI `wayland` feature | PASS under X11 |
+| `--no-default-features --features "wayland x11"` | 26,288,768 | both explicitly enabled | PASS under Wayland |
+
+The feature graph also showed `terminal-render/wayland` following the app's
+Wayland feature and `terminal-render/x11` following its X11 feature. No
+`terminal-daemon`, `terminal-engine`, or `terminal-input` dependency path
+contains GPUI. The smoke cases used the empty-window benchmark only; they did
+not claim full physical, clipboard, or compositor acceptance.
+
+## Matched resource proof
+
+All runs used the release binary, the same Wayland session, the same real
+terminal/daemon/shell path, a 2-second warm-up, a 30-second measurement
+window, 250 ms samples, and `CLK_TCK=100`. Loader debug output was not enabled
+for resource measurements. The shell CPU was zero ticks in every run and is
+reported as below measurement resolution.
+
+### CPU runs
+
+The values below are GUI `utime/stime` ticks and daemon `utime/stime` ticks;
+the raw tick total is the GUI total. Daemon CPU is reported separately.
+
+| mode/run | elapsed s | GUI u/s ticks | GUI CPU | daemon u/s ticks | daemon CPU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| default 1 | 30.341 | 1/1 (2) | 0.066% | 2/0 (2) | 0.066% |
+| default 2 | 30.270 | 1/0 (1) | 0.033% | 2/0 (2) | 0.066% |
+| default 3 | 29.942 | 1/0 (1) | 0.033% | 1/0 (1) | 0.033% |
+| default 4 | 30.038 | 3/2 (5) | 0.166% | 2/0 (2) | 0.067% |
+| default 5 | 30.285 | 0/1 (1) | 0.033% | 1/0 (1) | 0.033% |
+| filtered 1 | 30.196 | 0/1 (1) | 0.033% | 2/0 (2) | 0.066% |
+| filtered 2 | 30.405 | 0/1 (1) | 0.033% | 2/0 (2) | 0.066% |
+| filtered 3 | 30.252 | 0/0 (0) | below resolution (<0.033%) | 1/0 (1) | 0.033% |
+| filtered 4 | 30.360 | 2/2 (4) | 0.132% | 1/1 (2) | 0.066% |
+| filtered 5 | 30.357 | 1/1 (2) | 0.066% | 1/0 (1) | 0.033% |
+
+Across the five default runs, GUI CPU was median 0.033% with a 0.033–0.166%
+range; daemon CPU was median 0.066% with a 0.033–0.067% range. Across the five
+filtered runs, GUI CPU was median 0.033% with one sample below the 0.033%
+resolution and a maximum of 0.132%; daemon CPU was median 0.066% with a
+0.033–0.066% range. The full-product idle CPU target is met.
+
+### Memory runs
+
+Each value is the median long-idle sample for that run, in KiB. PSS is
+reported for attribution; the unchanged acceptance target is combined RSS.
+
+| mode/run | GUI RSS/PSS | daemon RSS/PSS | shell RSS/PSS | combined RSS |
+| --- | ---: | ---: | ---: | ---: |
+| default 1 | 58,876 / 53,644 | 7,192 / 5,006 | 8,552 / 4,792 | 74,620 |
+| default 2 | 58,996 / 53,633 | 7,420 / 5,232 | 8,564 / 4,790 | 74,980 |
+| default 3 | 58,948 / 53,660 | 7,336 / 5,192 | 8,572 / 4,792 | 74,856 |
+| default 4 | 58,656 / 53,319 | 7,240 / 5,057 | 8,572 / 4,806 | 74,468 |
+| default 5 | 58,588 / 53,393 | 7,436 / 5,249 | 8,584 / 4,817 | 74,608 |
+| filtered 1 | 28,684 / 23,272 | 7,436 / 5,248 | 8,544 / 4,754 | 44,664 |
+| filtered 2 | 28,544 / 23,158 | 7,436 / 5,248 | 8,564 / 4,771 | 44,544 |
+| filtered 3 | 28,648 / 23,261 | 7,412 / 5,224 | 8,572 / 4,790 | 44,632 |
+| filtered 4 | 28,608 / 23,177 | 7,472 / 5,284 | 8,572 / 4,764 | 44,652 |
+| filtered 5 | 28,580 / 23,224 | 7,420 / 5,232 | 8,580 / 4,780 | 44,580 |
+
+Medians across the five runs were:
+
+| mode | GUI RSS/PSS | daemon RSS/PSS | shell RSS/PSS | combined RSS/PSS |
+| --- | ---: | ---: | ---: | ---: |
+| default | 58,876 / 53,633 | 7,336 / 5,192 | 8,572 / 4,792 | 74,620 / 63,459 |
+| filtered | 28,608 / 23,224 | 7,436 / 5,248 | 8,572 / 4,771 | 44,632 / 33,236 |
+
+The filtered control reduced median GUI RSS by 30,268 KiB (51.41%), combined
+RSS by 29,988 KiB (40.19%), and GUI PSS by 30,409 KiB (56.70%). The default
+combined RSS target of 60 MiB remains missed; the opt-in filtered mode is below
+the target at 43.6 MiB. This closes the memory hold item only for the explicit
+filtered mode.
+
+### Renderer and frame-loop regression
+
+Every final full-path run reported zero idle row-cache rebuilds and about
+4.0 `RequestDeltas` cycles per second. Filtered runs reported zero retry
+schedules and zero reschedule requests. The filtered frame metrics ranged
+from zero to 32 requested callbacks and zero to 28 draws depending on
+compositor delivery, while the demand-driven patch continued to avoid retry
+activity. The filtered benchmark counters reported zero row-cache rebuilds in
+all five runs.
+
+No renderer, row-cache, font, frame-loop, clipboard, or backend code was
+changed by this policy proof.
+
+### Startup
+
+The same five real-terminal runs recorded first validated canvas startup:
+
+```text
+default: 138.594, 74.273, 98.525, 131.405, 84.633 ms
+  median 98.525 ms; p95 138.594 ms
+filtered: 67.368, 69.861, 93.309, 52.646, 72.358 ms
+  median 69.861 ms; p95 93.309 ms
+```
+
+Both warm-start sets meet the `<=200 ms` target. Cold-ish startup was not
+measured.
+
+## Environment and failure probes
+
+The bounded `--benchmark-vulkan-policy` diagnostic verified:
+
+- no CLI and no environment: normal launch, no re-exec;
+- select, disable, and select-plus-disable: one re-exec, exact values visible
+  in the child, and no second re-exec;
+- each of `VK_DRIVER_FILES`, `VK_ICD_FILENAMES`, `VK_ADD_DRIVER_FILES`,
+  `VK_LOADER_DRIVERS_SELECT`, `VK_LOADER_DRIVERS_DISABLE`, and
+  `VK_LOADER_DEVICE_SELECT`: preserved with no CLI and rejected as a clear
+  conflict when a CLI filter was also supplied;
+- whitespace-only CLI input: non-zero validation error; and
+- a no-match select filter: non-zero `termstead:` error before GPUI, with no
+  panic or silent fallback.
+
+The application diagnostic labels loader honor as `unverified`; loader debug
+output and process/open maps are the acceptance evidence for actual loader
+behavior. `VK_LOADER_DEBUG` is not enabled by normal startup or resource
+measurements.
+
+## Scope and follow-ups
+
+No Intel, AMD, NVIDIA, Mesa, lavapipe, or other host-specific policy appears
+in first-party implementation code. The host names above are recorded only as
+acceptance evidence. No GPU policy is hard-coded, no launcher binary was
+added, and no Cargo dependency or lockfile change was made.
+
+The proof does not establish universal loader support on old distributions,
+cross-host memory behavior, multi-GPU policy correctness, elevated-privilege
+behavior, or physical/compositor acceptance. Wayland external clipboard read
+remains deferred. The default system-discovery memory miss remains visible to
+the product gate.
+
+The next task is:
+
+```text
+Implement the approved asynchronous Wayland clipboard boundary.
+```
+
+That task is not implemented by this branch.
