@@ -21,6 +21,16 @@ SAMPLE_INTERVAL="${TERMSTEAD_ACCEPTANCE_SAMPLE_INTERVAL:-0.25}"
 EXIT_AFTER_MS="${TERMSTEAD_ACCEPTANCE_EXIT_AFTER_MS:-$((MEASURE_AFTER_MS + DURATION_MS + 500))}"
 KEEP_FILES="${TERMSTEAD_ACCEPTANCE_KEEP:-0}"
 WORK_DIR="${TERMSTEAD_ACCEPTANCE_WORK_DIR:-$(mktemp -d /tmp/termstead-gpui-acceptance.XXXXXX)}"
+VULKAN_DRIVER_SELECT="${TERMSTEAD_ACCEPTANCE_VULKAN_DRIVER_SELECT:-}"
+VULKAN_DRIVER_DISABLE="${TERMSTEAD_ACCEPTANCE_VULKAN_DRIVER_DISABLE:-}"
+
+VULKAN_POLICY_ARGS=()
+if [[ -n "${VULKAN_DRIVER_SELECT}" ]]; then
+    VULKAN_POLICY_ARGS+=(--vulkan-driver-select "${VULKAN_DRIVER_SELECT}")
+fi
+if [[ -n "${VULKAN_DRIVER_DISABLE}" ]]; then
+    VULKAN_POLICY_ARGS+=(--vulkan-driver-disable "${VULKAN_DRIVER_DISABLE}")
+fi
 
 daemon_pid=""
 socket_path=""
@@ -214,12 +224,12 @@ sample_runtime() {
             flags="${flags} --benchmark-force-cursor-blink"
         fi
         # shellcheck disable=SC2086
-        GPUI_FRAME_LOOP_METRICS=1 GPUI_FRAME_LOOP_METRICS_START_AFTER_MS="${MEASURE_AFTER_MS}" "${APP_BIN}" --socket "${socket_path}" --session "${session}" ${flags} \
+        GPUI_FRAME_LOOP_METRICS=1 GPUI_FRAME_LOOP_METRICS_START_AFTER_MS="${MEASURE_AFTER_MS}" "${APP_BIN}" --socket "${socket_path}" --session "${session}" ${flags} "${VULKAN_POLICY_ARGS[@]}" \
             --benchmark-measure-after-ms "${MEASURE_AFTER_MS}" \
             --exit-after-ms "${EXIT_AFTER_MS}" >"${log_file}" 2>&1 &
     else
         # shellcheck disable=SC2086
-        GPUI_FRAME_LOOP_METRICS=1 GPUI_FRAME_LOOP_METRICS_START_AFTER_MS="${MEASURE_AFTER_MS}" "${APP_BIN}" ${flags} \
+        GPUI_FRAME_LOOP_METRICS=1 GPUI_FRAME_LOOP_METRICS_START_AFTER_MS="${MEASURE_AFTER_MS}" "${APP_BIN}" ${flags} "${VULKAN_POLICY_ARGS[@]}" \
             --benchmark-measure-after-ms "${MEASURE_AFTER_MS}" \
             --exit-after-ms "${EXIT_AFTER_MS}" >"${log_file}" 2>&1 &
     fi
@@ -374,6 +384,9 @@ sample_runtime() {
     if rg -q 'TERMSTEAD_BENCHMARK_METRICS' "${log_file}"; then
         rg 'TERMSTEAD_BENCHMARK_METRICS' "${log_file}"
     fi
+    if rg -q 'TERMSTEAD_VULKAN_POLICY' "${log_file}"; then
+        rg 'TERMSTEAD_VULKAN_POLICY' "${log_file}"
+    fi
     if rg -q 'GPUI_FRAME_LOOP_METRICS' "${log_file}"; then
         rg 'GPUI_FRAME_LOOP_METRICS' "${log_file}"
     fi
@@ -383,7 +396,7 @@ sample_runtime() {
 }
 
 require_binaries
-echo "ENV session=${XDG_SESSION_TYPE:-unknown} display=${DISPLAY:-unset} wayland=${WAYLAND_DISPLAY:-unset} clk_tck=${CLK_TCK} warmup_s=${WARMUP_SECONDS} measure_after_ms=${MEASURE_AFTER_MS} duration_s=${DURATION_SECONDS} sample_interval_s=${SAMPLE_INTERVAL} work_dir=${WORK_DIR}"
+echo "ENV session=${XDG_SESSION_TYPE:-unknown} display=${DISPLAY:-unset} wayland=${WAYLAND_DISPLAY:-unset} clk_tck=${CLK_TCK} warmup_s=${WARMUP_SECONDS} measure_after_ms=${MEASURE_AFTER_MS} duration_s=${DURATION_SECONDS} sample_interval_s=${SAMPLE_INTERVAL} vulkan_driver_select=${VULKAN_DRIVER_SELECT:-<unset>} vulkan_driver_disable=${VULKAN_DRIVER_DISABLE:-<unset>} work_dir=${WORK_DIR}"
 
 run_scenario() {
     case "$1" in

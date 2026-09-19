@@ -1,8 +1,11 @@
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
+use std::env;
+use std::ffi::OsStr;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SendError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -33,6 +36,12 @@ use termstead_terminal_render::{
     TerminalRenderConfig, TerminalRenderer, cursor_rect, grid_size_for_viewport,
     key_input_from_sample,
 };
+
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+
+mod vulkan_policy;
+use vulkan_policy::{ExistingVulkanEnvironment, PolicyResolution};
 
 const UI_ACTIVE_PUMP_INTERVAL: Duration = Duration::from_millis(33);
 const UI_IDLE_PUMP_INTERVAL: Duration = Duration::from_millis(250);
@@ -355,7 +364,12 @@ impl BenchmarkCounterState {
 
 /// Start the minimal production terminal client.
 pub fn run() -> Result<(), String> {
-    run_with_args(AppArgs::parse())
+    let args = AppArgs::parse();
+    apply_vulkan_policy(&args)?;
+    if args.benchmark_vulkan_policy {
+        return Ok(());
+    }
+    run_with_args(args)
 }
 
 #[derive(Clone, Debug, Parser)]
@@ -384,6 +398,19 @@ pub struct AppArgs {
     /// not invoked by this bounded probe; see `clipboard_test`.
     #[arg(long)]
     pub clipboard_test: bool,
+    /// Advanced Vulkan loader filter matching comma-separated driver-manifest filename
+    /// globs, not GPU or device names; requires loader support. The value is passed
+    /// unchanged to VK_LOADER_DRIVERS_SELECT before GPUI starts. No filter is the default.
+    #[arg(long, value_name = "GLOBS")]
+    pub vulkan_driver_select: Option<String>,
+    /// Advanced Vulkan loader filter matching comma-separated driver-manifest filename
+    /// globs, not GPU or device names; requires loader support. The value is passed
+    /// unchanged to VK_LOADER_DRIVERS_DISABLE before GPUI starts. No filter is the default.
+    #[arg(long, value_name = "GLOBS")]
+    pub vulkan_driver_disable: Option<String>,
+    /// Benchmark-only policy-resolution diagnostic; never initializes GPUI.
+    #[arg(long, hide = true)]
+    pub benchmark_vulkan_policy: bool,
     /// Benchmark-only empty GPUI window; never used by normal product startup.
     #[arg(long, hide = true)]
     pub benchmark_empty_window: bool,
@@ -409,6 +436,100 @@ pub struct AppArgs {
     /// Benchmark-only bounded sequence of 100 programmatic window resizes.
     #[arg(long, hide = true)]
     pub benchmark_rapid_resize: bool,
+}
+
+fn apply_vulkan_policy(args: &AppArgs) -> Result<(), String> {
+    let existing = ExistingVulkanEnvironment::from_process();
+    let physical_device_environment = ExistingVulkanEnvironment::physical_device_names();
+    let internal_marker =
+        env::var_os(vulkan_policy::INTERNAL_POLICY_MARKER).as_deref() == Some(OsStr::new("1"));
+    let resolution = vulkan_policy::resolve(
+        args.vulkan_driver_select.as_deref(),
+        args.vulkan_driver_disable.as_deref(),
+        existing,
+        internal_marker,
+    );
+    if internal_marker {
+        vulkan_policy::validate_applied_filter_environment(
+            args.vulkan_driver_select.as_deref(),
+            args.vulkan_driver_disable.as_deref(),
+        )?;
+    }
+
+    if args.benchmark_instrumentation || args.benchmark_vulkan_policy {
+        match &resolution {
+            Ok(PolicyResolution::LaunchNormally) if internal_marker => eprintln!(
+                "TERMSTEAD_VULKAN_POLICY action=continue_after_reexec marker=true loader_honored=unverified physical={} applied_select={} applied_disable={}",
+                physical_device_environment.join(","),
+                env::var("VK_LOADER_DRIVERS_SELECT").unwrap_or_else(|_| "<unset>".to_owned()),
+                env::var("VK_LOADER_DRIVERS_DISABLE").unwrap_or_else(|_| "<unset>".to_owned()),
+            ),
+            Ok(PolicyResolution::LaunchNormally) => eprintln!(
+                "TERMSTEAD_VULKAN_POLICY action=normal requested=false existing={} physical={} marker=false",
+                existing.names().join(","),
+                physical_device_environment.join(",")
+            ),
+            Ok(PolicyResolution::ReExec { select, disable }) => eprintln!(
+                "TERMSTEAD_VULKAN_POLICY action=reexec requested=true existing={} physical={} marker=false loader_honored=unverified select={} disable={}",
+                existing.names().join(","),
+                physical_device_environment.join(","),
+                select.as_deref().unwrap_or("<unset>"),
+                disable.as_deref().unwrap_or("<unset>"),
+            ),
+            Err(error) => eprintln!(
+                "TERMSTEAD_VULKAN_POLICY action=conflict requested=true existing={} physical={} marker={} error={error}",
+                existing.names().join(","),
+                physical_device_environment.join(","),
+                internal_marker,
+            ),
+        }
+    }
+
+    let resolution = resolution?;
+    if internal_marker {
+        vulkan_policy::validate_select_candidates(
+            args.vulkan_driver_select.as_deref(),
+            args.vulkan_driver_disable.as_deref(),
+        )?;
+    }
+    let PolicyResolution::ReExec { select, disable } = resolution else {
+        return Ok(());
+    };
+
+    let executable = env::current_exe().map_err(|error| {
+        format!("cannot locate the Termstead executable for Vulkan re-exec: {error}")
+    })?;
+    let mut command = Command::new(&executable);
+    command.args(env::args_os().skip(1));
+    command.env(vulkan_policy::INTERNAL_POLICY_MARKER, "1");
+    if let Some(select) = select {
+        command.env("VK_LOADER_DRIVERS_SELECT", select);
+    }
+    if let Some(disable) = disable {
+        command.env("VK_LOADER_DRIVERS_DISABLE", disable);
+    }
+
+    #[cfg(unix)]
+    {
+        let error = command.exec();
+        Err(format!(
+            "cannot re-exec Termstead before GPUI/Vulkan initialization: {error}"
+        ))
+    }
+
+    #[cfg(not(unix))]
+    {
+        let status = command.status().map_err(|error| {
+            format!("cannot re-exec Termstead before GPUI/Vulkan initialization: {error}")
+        })?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "Vulkan-filtered Termstead process exited unsuccessfully: {status}"
+            ))
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
