@@ -4,6 +4,7 @@ use std::{
     ptr::NonNull,
     rc::Rc,
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use blade_graphics as gpu;
@@ -136,6 +137,7 @@ enum FrameLoop {
     Scheduled,
     RetryScheduled,
     Parked,
+    Closed,
 }
 
 impl FrameLoop {
@@ -143,18 +145,37 @@ impl FrameLoop {
         match self {
             Self::Parked => (Self::Scheduled, true),
             Self::Ticking => (Self::RescheduleRequested, false),
+            Self::Closed => (Self::Closed, false),
             other => (other, false),
         }
     }
 
     fn after_frame(self, redraw_requested: bool) -> Self {
-        if self == Self::AwaitingCallback {
+        if self == Self::Closed {
+            self
+        } else if self == Self::AwaitingCallback {
             self
         } else if self == Self::RescheduleRequested || redraw_requested {
             Self::RetryScheduled
         } else {
             Self::Parked
         }
+    }
+
+    fn callback_fired(self, callback_is_current: bool) -> (Self, bool) {
+        if callback_is_current && self == Self::AwaitingCallback {
+            (Self::Ticking, true)
+        } else {
+            (self, false)
+        }
+    }
+
+    fn should_arm_callback(self, callback_pending: bool) -> bool {
+        !callback_pending && self != Self::Closed
+    }
+
+    fn close(self) -> Self {
+        Self::Closed
     }
 }
 
@@ -195,6 +216,57 @@ mod frame_loop_tests {
             FrameLoop::RetryScheduled
         );
     }
+
+    #[test]
+    fn redraw_during_active_draw_retains_one_follow_up() {
+        let (state, wake) = FrameLoop::Ticking.schedule();
+        assert_eq!(state, FrameLoop::RescheduleRequested);
+        assert!(!wake);
+        assert_eq!(
+            state.after_frame(false),
+            FrameLoop::RetryScheduled,
+            "one paced retry must remain after the active draw completes"
+        );
+    }
+
+    #[test]
+    fn repeated_redraw_requests_are_coalesced() {
+        let (scheduled, wake) = FrameLoop::Parked.schedule();
+        assert!(wake);
+        assert_eq!(scheduled.schedule(), (FrameLoop::Scheduled, false));
+        assert_eq!(
+            FrameLoop::Ticking.schedule().0.schedule(),
+            (FrameLoop::RescheduleRequested, false)
+        );
+        assert_eq!(
+            FrameLoop::RetryScheduled.schedule(),
+            (FrameLoop::RetryScheduled, false)
+        );
+    }
+
+    #[test]
+    fn callback_identity_and_pending_state_are_checked() {
+        assert_eq!(
+            FrameLoop::AwaitingCallback.callback_fired(false),
+            (FrameLoop::AwaitingCallback, false)
+        );
+        assert_eq!(
+            FrameLoop::AwaitingCallback.callback_fired(true),
+            (FrameLoop::Ticking, true)
+        );
+        assert!(!FrameLoop::AwaitingCallback.should_arm_callback(true));
+        assert!(FrameLoop::Ticking.should_arm_callback(false));
+    }
+
+    #[test]
+    fn close_is_terminal_for_future_wakes_and_callbacks() {
+        let closed = FrameLoop::Parked.close();
+        assert_eq!(closed, FrameLoop::Closed);
+        assert_eq!(closed.schedule(), (FrameLoop::Closed, false));
+        assert_eq!(closed.callback_fired(true), (FrameLoop::Closed, false));
+        assert!(!closed.should_arm_callback(false));
+        assert_eq!(closed.after_frame(true), FrameLoop::Closed);
+    }
 }
 
 #[derive(Default)]
@@ -208,28 +280,109 @@ struct FrameLoopMetrics {
     park_transitions: u64,
     wake_from_park: u64,
     draws: u64,
+    measurement_baseline: Option<FrameLoopMetricSnapshot>,
+    measurement_start_after: Option<Instant>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct FrameLoopMetricSnapshot {
+    request_frame_callbacks: u64,
+    wayland_frame_callbacks_armed: u64,
+    wayland_frame_callbacks_fired: u64,
+    retry_schedules: u64,
+    reschedule_requests: u64,
+    park_transitions: u64,
+    wake_from_park: u64,
+    draws: u64,
+}
+
+impl FrameLoopMetricSnapshot {
+    fn saturating_sub(self, baseline: Self) -> Self {
+        Self {
+            request_frame_callbacks: self
+                .request_frame_callbacks
+                .saturating_sub(baseline.request_frame_callbacks),
+            wayland_frame_callbacks_armed: self
+                .wayland_frame_callbacks_armed
+                .saturating_sub(baseline.wayland_frame_callbacks_armed),
+            wayland_frame_callbacks_fired: self
+                .wayland_frame_callbacks_fired
+                .saturating_sub(baseline.wayland_frame_callbacks_fired),
+            retry_schedules: self.retry_schedules.saturating_sub(baseline.retry_schedules),
+            reschedule_requests: self
+                .reschedule_requests
+                .saturating_sub(baseline.reschedule_requests),
+            park_transitions: self
+                .park_transitions
+                .saturating_sub(baseline.park_transitions),
+            wake_from_park: self
+                .wake_from_park
+                .saturating_sub(baseline.wake_from_park),
+            draws: self.draws.saturating_sub(baseline.draws),
+        }
+    }
 }
 
 impl FrameLoopMetrics {
     fn new() -> Self {
+        let measurement_start_after = std::env::var("GPUI_FRAME_LOOP_METRICS_START_AFTER_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .map(|delay| Instant::now() + Duration::from_millis(delay));
         Self {
             enabled: std::env::var_os("GPUI_FRAME_LOOP_METRICS").is_some(),
+            measurement_start_after,
             ..Default::default()
         }
     }
 
-    fn emit(&self) {
+    fn begin_measurement_if_due(&mut self) {
+        if self.enabled
+            && self.measurement_baseline.is_none()
+            && self
+                .measurement_start_after
+                .is_some_and(|start| Instant::now() >= start)
+        {
+            self.measurement_baseline = Some(self.snapshot());
+            eprintln!("GPUI_FRAME_LOOP_METRICS measurement_window_started=1");
+        }
+    }
+
+    fn snapshot(&self) -> FrameLoopMetricSnapshot {
+        FrameLoopMetricSnapshot {
+            request_frame_callbacks: self.request_frame_callbacks,
+            wayland_frame_callbacks_armed: self.wayland_frame_callbacks_armed,
+            wayland_frame_callbacks_fired: self.wayland_frame_callbacks_fired,
+            retry_schedules: self.retry_schedules,
+            reschedule_requests: self.reschedule_requests,
+            park_transitions: self.park_transitions,
+            wake_from_park: self.wake_from_park,
+            draws: self.draws,
+        }
+    }
+
+    fn emit(&mut self) {
         if self.enabled {
+            self.begin_measurement_if_due();
+            let values = self
+                .measurement_baseline
+                .map(|baseline| self.snapshot().saturating_sub(baseline))
+                .unwrap_or_else(|| self.snapshot());
+            let scope = if self.measurement_baseline.is_some() {
+                "measurement"
+            } else {
+                "lifetime"
+            };
             eprintln!(
-                "GPUI_FRAME_LOOP_METRICS request_frame_callbacks={} wayland_frame_callbacks_armed={} wayland_frame_callbacks_fired={} retry_schedules={} reschedule_requests={} park_transitions={} wake_from_park={} draws={}",
-                self.request_frame_callbacks,
-                self.wayland_frame_callbacks_armed,
-                self.wayland_frame_callbacks_fired,
-                self.retry_schedules,
-                self.reschedule_requests,
-                self.park_transitions,
-                self.wake_from_park,
-                self.draws,
+                "GPUI_FRAME_LOOP_METRICS scope={scope} request_frame_callbacks={} wayland_frame_callbacks_armed={} wayland_frame_callbacks_fired={} retry_schedules={} reschedule_requests={} park_transitions={} wake_from_park={} draws={}",
+                values.request_frame_callbacks,
+                values.wayland_frame_callbacks_armed,
+                values.wayland_frame_callbacks_fired,
+                values.retry_schedules,
+                values.reschedule_requests,
+                values.park_transitions,
+                values.wake_from_park,
+                values.draws,
             );
         }
     }
@@ -346,8 +499,8 @@ pub enum ImeInput {
 
 impl Drop for WaylandWindow {
     fn drop(&mut self) {
-        self.0.set_parked();
-        self.0.metrics.borrow().emit();
+        self.0.close_frame_loop();
+        self.0.metrics.borrow_mut().emit();
 
         let mut state = self.0.state.borrow_mut();
         let surface_id = state.surface.id();
@@ -475,8 +628,15 @@ impl WaylandWindowStatePtr {
     }
 
     pub fn frame(&self) {
+        if self.frame_loop.get() == FrameLoop::Closed {
+            return;
+        }
         self.frame_loop.set(FrameLoop::Ticking);
-        self.metrics.borrow_mut().request_frame_callbacks += 1;
+        {
+            let mut metrics = self.metrics.borrow_mut();
+            metrics.begin_measurement_if_due();
+            metrics.request_frame_callbacks += 1;
+        }
 
         let mut state = self.state.borrow_mut();
         state.resize_throttle = false;
@@ -509,29 +669,59 @@ impl WaylandWindowStatePtr {
             )
         };
 
-        if next_state == FrameLoop::AwaitingCallback {
-            return;
-        }
-
-        if next_state == FrameLoop::RetryScheduled {
-            self.frame_loop.set(next_state);
-            self.metrics.borrow_mut().retry_schedules += 1;
-            client.schedule_frame_retry(&surface_id);
-        } else {
-            self.set_parked();
+        match next_state {
+            FrameLoop::AwaitingCallback | FrameLoop::Closed => {}
+            FrameLoop::RetryScheduled => {
+                self.frame_loop.set(next_state);
+                let mut metrics = self.metrics.borrow_mut();
+                metrics.begin_measurement_if_due();
+                metrics.retry_schedules += 1;
+                client.schedule_frame_retry(&surface_id);
+            }
+            _ => self.set_parked(),
         }
     }
 
     fn set_parked(&self) {
+        if self.frame_loop.get() == FrameLoop::Closed {
+            return;
+        }
         if self.frame_loop.replace(FrameLoop::Parked) != FrameLoop::Parked {
-            self.metrics.borrow_mut().park_transitions += 1;
+            let mut metrics = self.metrics.borrow_mut();
+            metrics.begin_measurement_if_due();
+            metrics.park_transitions += 1;
         }
     }
 
-    pub fn frame_callback_fired(&self) {
+    fn close_frame_loop(&self) {
+        self.frame_loop.set(self.frame_loop.get().close());
         self.state.borrow_mut().pending_frame_callback = None;
-        self.metrics.borrow_mut().wayland_frame_callbacks_fired += 1;
-        if self.frame_loop.get() == FrameLoop::AwaitingCallback {
+    }
+
+    pub fn frame_callback_fired(&self, callback: &wl_callback::WlCallback) {
+        if self.frame_loop.get() == FrameLoop::Closed {
+            return;
+        }
+        let callback_is_current = {
+            let mut state = self.state.borrow_mut();
+            let callback_is_current = state
+                .pending_frame_callback
+                .as_ref()
+                .is_some_and(|pending| pending.id() == callback.id());
+            if callback_is_current {
+                state.pending_frame_callback = None;
+            }
+            callback_is_current
+        };
+        let (next_state, should_frame) =
+            self.frame_loop.get().callback_fired(callback_is_current);
+        self.frame_loop.set(next_state);
+        if callback_is_current {
+            let mut metrics = self.metrics.borrow_mut();
+            metrics.begin_measurement_if_due();
+            metrics.wayland_frame_callbacks_fired += 1;
+        }
+        if should_frame {
             self.frame();
         }
     }
@@ -553,15 +743,22 @@ impl WaylandWindowStatePtr {
         let (next_state, wake) = current_state.schedule();
         self.frame_loop.set(next_state);
         if next_state == FrameLoop::RescheduleRequested {
-            self.metrics.borrow_mut().reschedule_requests += 1;
+            let mut metrics = self.metrics.borrow_mut();
+            metrics.begin_measurement_if_due();
+            metrics.reschedule_requests += 1;
         }
         if wake {
-            self.metrics.borrow_mut().wake_from_park += 1;
+            let mut metrics = self.metrics.borrow_mut();
+            metrics.begin_measurement_if_due();
+            metrics.wake_from_park += 1;
             self.frame_ping.ping();
         }
     }
 
     fn request_redraw(&self) {
+        if self.frame_loop.get() == FrameLoop::Closed {
+            return;
+        }
         self.state.borrow_mut().redraw_requested = true;
         self.schedule_frame();
     }
@@ -1228,14 +1425,28 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn draw(&self, scene: &Scene) {
+        if self.0.frame_loop.get() == FrameLoop::Closed {
+            return;
+        }
         let mut state = self.borrow_mut();
         state.redraw_requested = false;
-        if state.pending_frame_callback.is_none() {
+        if self
+            .0
+            .frame_loop
+            .get()
+            .should_arm_callback(state.pending_frame_callback.is_some())
+        {
             let callback = state.surface.frame(&state.globals.qh, state.surface.id());
             state.pending_frame_callback = Some(callback);
-            self.0.metrics.borrow_mut().wayland_frame_callbacks_armed += 1;
+            let mut metrics = self.0.metrics.borrow_mut();
+            metrics.begin_measurement_if_due();
+            metrics.wayland_frame_callbacks_armed += 1;
         }
-        self.0.metrics.borrow_mut().draws += 1;
+        {
+            let mut metrics = self.0.metrics.borrow_mut();
+            metrics.begin_measurement_if_due();
+            metrics.draws += 1;
+        }
         state.renderer.draw(scene);
         state.surface.commit();
         if self.0.frame_loop.get() != FrameLoop::RescheduleRequested {

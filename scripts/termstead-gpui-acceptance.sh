@@ -13,9 +13,12 @@ DAEMON_BIN="${TERMSTEAD_ACCEPTANCE_DAEMON_BIN:-${ROOT_DIR}/target/release/termin
 TERMCTL_BIN="${TERMSTEAD_ACCEPTANCE_TERMCTL_BIN:-${ROOT_DIR}/target/release/termctl}"
 CLK_TCK="$(getconf CLK_TCK)"
 WARMUP_SECONDS="${TERMSTEAD_ACCEPTANCE_WARMUP_SECONDS:-2}"
+WARMUP_MS="${TERMSTEAD_ACCEPTANCE_WARMUP_MS:-$(awk -v seconds="${WARMUP_SECONDS}" 'BEGIN { printf "%d", seconds * 1000 }')}"
 DURATION_SECONDS="${TERMSTEAD_ACCEPTANCE_DURATION_SECONDS:-30}"
+DURATION_MS="$((DURATION_SECONDS * 1000))"
+MEASURE_AFTER_MS="${TERMSTEAD_ACCEPTANCE_MEASURE_AFTER_MS:-${WARMUP_MS}}"
 SAMPLE_INTERVAL="${TERMSTEAD_ACCEPTANCE_SAMPLE_INTERVAL:-0.25}"
-EXIT_AFTER_MS="${TERMSTEAD_ACCEPTANCE_EXIT_AFTER_MS:-$(((${WARMUP_SECONDS%.*}+DURATION_SECONDS+3)*1000))}"
+EXIT_AFTER_MS="${TERMSTEAD_ACCEPTANCE_EXIT_AFTER_MS:-$((MEASURE_AFTER_MS + DURATION_MS + 500))}"
 KEEP_FILES="${TERMSTEAD_ACCEPTANCE_KEEP:-0}"
 WORK_DIR="${TERMSTEAD_ACCEPTANCE_WORK_DIR:-$(mktemp -d /tmp/termstead-gpui-acceptance.XXXXXX)}"
 
@@ -211,11 +214,14 @@ sample_runtime() {
             flags="${flags} --benchmark-force-cursor-blink"
         fi
         # shellcheck disable=SC2086
-        GPUI_FRAME_LOOP_METRICS=1 "${APP_BIN}" --socket "${socket_path}" --session "${session}" ${flags} \
+        GPUI_FRAME_LOOP_METRICS=1 GPUI_FRAME_LOOP_METRICS_START_AFTER_MS="${MEASURE_AFTER_MS}" "${APP_BIN}" --socket "${socket_path}" --session "${session}" ${flags} \
+            --benchmark-measure-after-ms "${MEASURE_AFTER_MS}" \
             --exit-after-ms "${EXIT_AFTER_MS}" >"${log_file}" 2>&1 &
     else
         # shellcheck disable=SC2086
-        GPUI_FRAME_LOOP_METRICS=1 "${APP_BIN}" ${flags} --exit-after-ms "${EXIT_AFTER_MS}" >"${log_file}" 2>&1 &
+        GPUI_FRAME_LOOP_METRICS=1 GPUI_FRAME_LOOP_METRICS_START_AFTER_MS="${MEASURE_AFTER_MS}" "${APP_BIN}" ${flags} \
+            --benchmark-measure-after-ms "${MEASURE_AFTER_MS}" \
+            --exit-after-ms "${EXIT_AFTER_MS}" >"${log_file}" 2>&1 &
     fi
     app_pid=$!
 
@@ -229,6 +235,21 @@ sample_runtime() {
         sleep 0.01
     done
     sleep "${WARMUP_SECONDS}"
+    for _ in $(seq 1 200); do
+        if rg -q 'TERMSTEAD_BENCHMARK_MEASUREMENT_START' "${log_file}" 2>/dev/null; then
+            break
+        fi
+        if ! kill -0 "${app_pid}" 2>/dev/null; then
+            break
+        fi
+        sleep 0.01
+    done
+    if ! rg -q 'TERMSTEAD_BENCHMARK_MEASUREMENT_START' "${log_file}" 2>/dev/null; then
+        echo "benchmark measurement window did not start: ${log_file}" >&2
+        kill "${app_pid}" 2>/dev/null || true
+        wait "${app_pid}" 2>/dev/null || true
+        exit 1
+    fi
 
     local sample_index=0
     while kill -0 "${app_pid}" 2>/dev/null; do
@@ -301,6 +322,13 @@ sample_runtime() {
     stop_daemon
 
     awk -v scenario="${name}" -v ticks_per_second="${CLK_TCK}" -v exit_status="${status}" '
+        function cpu_value(raw_ticks, elapsed, ticks_per_second, resolution) {
+            if (raw_ticks == 0) {
+                resolution = 100 / (ticks_per_second * elapsed)
+                return sprintf("below_measurement_resolution(<%.3f%%)", resolution)
+            }
+            return sprintf("%.3f", (raw_ticks / ticks_per_second) / elapsed * 100)
+        }
         function median_column(column, n, sorted, i, j, tmp) {
             for (i = 1; i <= n; i++) sorted[i] = field[column, i]
             for (i = 1; i <= n; i++) for (j = i + 1; j <= n; j++) if (sorted[j] < sorted[i]) {
@@ -329,11 +357,11 @@ sample_runtime() {
             shell_utime_delta = field[32, n] - field[32, 1]
             shell_stime_delta = field[33, n] - field[33, 1]
             shell_raw_delta = shell_utime_delta + shell_stime_delta
-            if (elapsed_s > 0) cpu = sprintf("%.3f", (raw_delta / ticks_per_second) / elapsed_s * 100)
+            if (elapsed_s > 0) cpu = cpu_value(raw_delta, elapsed_s, ticks_per_second)
             else cpu = "unavailable"
-            if (elapsed_s > 0) daemon_cpu = sprintf("%.3f", (daemon_raw_delta / ticks_per_second) / elapsed_s * 100)
+            if (elapsed_s > 0) daemon_cpu = cpu_value(daemon_raw_delta, elapsed_s, ticks_per_second)
             else daemon_cpu = "unavailable"
-            if (elapsed_s > 0) shell_cpu = sprintf("%.3f", (shell_raw_delta / ticks_per_second) / elapsed_s * 100)
+            if (elapsed_s > 0) shell_cpu = cpu_value(shell_raw_delta, elapsed_s, ticks_per_second)
             else shell_cpu = "unavailable"
             printf "RESULT scenario=%s samples=%d elapsed_s=%.3f gui_utime_first=%d gui_utime_last=%d gui_utime_delta=%d gui_stime_first=%d gui_stime_last=%d gui_stime_delta=%d raw_ticks_delta=%d clk_tck=%d gui_cpu_percent=%s ", scenario, n, elapsed_s, field[10, 1], field[10, n], gui_utime_delta, field[11, 1], field[11, n], gui_stime_delta, raw_delta, ticks_per_second, cpu
             printf "daemon_utime_delta=%d daemon_stime_delta=%d daemon_raw_ticks_delta=%d daemon_cpu_percent=%s shell_utime_delta=%d shell_stime_delta=%d shell_raw_ticks_delta=%d shell_cpu_percent=%s ", daemon_utime_delta, daemon_stime_delta, daemon_raw_delta, daemon_cpu, shell_utime_delta, shell_stime_delta, shell_raw_delta, shell_cpu
@@ -349,10 +377,13 @@ sample_runtime() {
     if rg -q 'GPUI_FRAME_LOOP_METRICS' "${log_file}"; then
         rg 'GPUI_FRAME_LOOP_METRICS' "${log_file}"
     fi
+    if rg -q 'TERMSTEAD_RAPID_RESIZE' "${log_file}"; then
+        rg 'TERMSTEAD_RAPID_RESIZE' "${log_file}"
+    fi
 }
 
 require_binaries
-echo "ENV session=${XDG_SESSION_TYPE:-unknown} display=${DISPLAY:-unset} wayland=${WAYLAND_DISPLAY:-unset} clk_tck=${CLK_TCK} warmup_s=${WARMUP_SECONDS} duration_s=${DURATION_SECONDS} sample_interval_s=${SAMPLE_INTERVAL} work_dir=${WORK_DIR}"
+echo "ENV session=${XDG_SESSION_TYPE:-unknown} display=${DISPLAY:-unset} wayland=${WAYLAND_DISPLAY:-unset} clk_tck=${CLK_TCK} warmup_s=${WARMUP_SECONDS} measure_after_ms=${MEASURE_AFTER_MS} duration_s=${DURATION_SECONDS} sample_interval_s=${SAMPLE_INTERVAL} work_dir=${WORK_DIR}"
 
 run_scenario() {
     case "$1" in
@@ -373,6 +404,9 @@ run_scenario() {
             ;;
         real-terminal-full)
             sample_runtime real-terminal-full "--benchmark-instrumentation" 1
+            ;;
+        real-terminal-rapid-resize)
+            sample_runtime real-terminal-rapid-resize "--benchmark-instrumentation --benchmark-rapid-resize" 1
             ;;
         *)
             echo "unknown acceptance scenario: $1" >&2
