@@ -25,7 +25,7 @@ repeated resource evidence, Wayland acceptance, and physical/compositor
 acceptance remain outstanding.
 
 ```text
-DESIGN GATE: READY FOR MITIGATION IMPLEMENTATION
+DESIGN GATE: READY FOR FRAME-LOOP IMPLEMENTATION
 ```
 
 ### Decision table
@@ -169,6 +169,22 @@ Linux platform code into `gpui_linux`, moved rendering to `gpui_wgpu`, and
 changed the frame scheduling interfaces. The pinned 0.2.2 Blade code must be
 adapted deliberately.
 
+### Current upstream risk boundary
+
+The demand-driven change is relevant to idle scheduling, but it is not a
+general proof that every Wayland event-loop failure is solved. The official
+upstream issue [#61887](https://github.com/zed-industries/zed/issues/61887)
+reports a GNOME screen-lock/unlock case in which a Wayland socket `EAGAIN`
+caused a main-loop busy spin. The report is issue evidence, not a source-level
+causation proof and not evidence that the proposed backport is unsafe. It does
+mean that socket/compositor lifecycle recovery must be part of the future
+manual stress gate. Earlier official reports also describe fullscreen/tiling
+Wayland visual freezes, including [#55345](https://github.com/zed-industries/zed/issues/55345).
+
+These reports reinforce the need for explicit occlusion, fullscreen, delayed
+callback, lock/unlock, and display sleep/wake coverage. They do not justify
+pulling unrelated current-main fixes into the pinned GPUI source.
+
 ### Policy and alternatives
 
 ```text
@@ -233,19 +249,26 @@ where the backend exists:
 
 | scenario | required result |
 | --- | --- |
-| clean idle terminal for 60 seconds | no periodic terminal canvas paints, no row-cache rebuilds, no model mutations; callback/ping counts are bounded and explainable |
+| empty visible window for 60 seconds | no periodic terminal work; callback/ping counts are bounded and explainable |
+| clean idle real terminal for 60 seconds | no periodic terminal canvas paints, no row-cache rebuilds, no model mutations |
 | cursor blink enabled | cursor invalidations occur at the configured interval; zero text-row rebuilds for cursor-only changes |
+| cursor blink disabled | no cursor timer invalidations or text-row rebuilds while the scene remains unchanged |
+| continuous PTY output | output remains responsive, frames are not lost, and work does not collapse into a busy loop or stale presentation |
 | one localized daemon delta | one corresponding localized row rebuild and paint; no lost delta and no full-grid rebuild |
-| resize/expose/uncover | the visible grid is repainted and the loop does not remain parked |
+| resize and surface configure | the visible grid is repainted with correct dimensions and the loop does not remain parked |
+| expose, reveal, or occlusion change | a hidden/occluded surface eventually presents current content without polling continuously while occluded |
+| hidden/minimized/fullscreen where supported | no frozen window, no missed redraw, and no retry storm |
+| compositor callback delay or presentation failure | retry/fallback path makes progress without a busy loop |
 | queue work while parked | one wake and one necessary presentation; no duplicate callback storm |
-| fullscreen/hidden or delayed compositor callback | retry/fallback path makes progress without a busy loop |
 | close during an armed callback | callback resources and timers are cancelled without use-after-close or hang |
+| GNOME lock/unlock and display sleep/wake | manual release-follow-up stress case; no permanent busy spin, frozen content, or unrecoverable socket state |
 
 The repeated resource gate must rerun the empty control and the full real path
 after this patch. At least five independent warm-up-plus-30-second runs per
-case are preferred for the implementation review; raw `utime`, `stime`,
+case are required for the implementation review; raw `utime`, `stime`,
 `CLK_TCK`, elapsed time, thread attribution, and callback/ping counters are
-required. A low CPU result from one run is not sufficient.
+required. A low CPU result from one run is not sufficient. Lock/unlock and
+display sleep/wake are manual stress cases, not overnight automated tests.
 
 ### Rollback
 
@@ -315,6 +338,16 @@ loader-supported manifest filename filter. It must:
   environment values;
 - leave normal system-default discovery as the portable default.
 
+The precedence is explicit: (1) existing user/admin Vulkan environment wins;
+(2) an explicit Termstead opt-in is considered only when it does not override
+that environment; (3) absent both, the loader's normal system-default
+discovery is used. In particular, Termstead must not rewrite
+`VK_DRIVER_FILES`, `VK_ADD_DRIVER_FILES`, `VK_LOADER_DRIVERS_SELECT`, or
+`VK_LOADER_DRIVERS_DISABLE`. If both `VK_DRIVER_FILES` and the deprecated
+`VK_ICD_FILENAMES` are present, the loader's documented precedence remains in
+force: `VK_DRIVER_FILES` wins and the older value is ignored. Termstead must
+not try to merge or reinterpret those values.
+
 The implementation boundary should be outside the renderer's device loop when
 possible: a launcher/pre-init policy can configure the process before GPUI
 starts. A future Blade hook may make the policy easier to expose, but that
@@ -374,6 +407,11 @@ RESOURCE MEMORY MISS: MOSTLY GPUI/GPU-LOADER/DRIVER FLOOR
 control attributes a substantial part of the observed miss to loader/driver
 mapping. The final product gate still records RSS as missed until a portable
 policy or a revised product target is separately approved.
+
+The matched control makes a substantially lower RSS floor plausible on this
+host, but it does not establish that the `60 MiB` combined target is reachable
+across GPUs, loaders, distributions, or future drivers. No target waiver or
+PSS substitution is implied.
 
 ### Rollback
 
@@ -445,15 +483,30 @@ The design requirements are:
 7. Diagnostics: record duration, MIME, byte count, result class, and timeout;
    do not record clipboard contents.
 
+The exact byte cap and deadline may be selected during implementation review,
+but both must be finite, tested, and enforced before allocation can grow. Only
+explicitly allowed text MIME types are decoded as text; UTF-8 decoding must
+have a defined invalid-input result, and non-text offers must be rejected or
+handled by a separately approved path rather than coerced into terminal text.
+
 `smithay-clipboard` 0.7.3 is a credible reference for the worker shape. It
 uses a separate thread/event queue, nonblocking pipe reads, calloop sources,
-and exposes regular and primary selection operations. However, its public
-constructor is `unsafe` and takes a raw `wl_display` pointer with a lifetime
-invariant; its worker also maintains its own seat/focus state. GPUI 0.2.2
+and exposes regular and primary selection operations. Its public `load` and
+`load_primary` calls still wait synchronously for a worker reply, so Termstead
+would have to invoke them outside the GPUI event thread or add another async
+boundary. Its constructor is `unsafe` and takes a raw `wl_display` pointer
+with a lifetime invariant; its worker also maintains its own seat/focus state.
+GPUI 0.2.2
 exposes raw display/window handles through public handle traits but does not
 expose a safe async clipboard/seat ownership API. Because Termstead forbids
 unsafe code in the app crate, Smithay is a fallback integration reference, not
 an automatic drop-in.
+
+If the Smithay fallback is ever selected, its raw-display constructor and
+lifetime invariant must live in one dedicated, reviewed platform-adapter
+boundary. No unsafe code should spread into `terminal-app`, `terminal-render`,
+`terminal-core`, `terminal-daemon`, `terminal-input`, or `terminal-ipc`; the
+preferred GPUI patch avoids this new unsafe boundary entirely.
 
 Alternatives considered:
 
@@ -580,6 +633,14 @@ show progressively more explicit IME gating for unexpected input, multiple
 windows, and missing input handlers. They are comparison evidence, not a
 request to migrate current Zed platform code into Termstead.
 
+Physical keyboard, mouse, and external IME acceptance remain parallel rather
+than pre-UI blockers because the existing source/unit mappings and protocol
+tests already cover the intended semantic paths, and no current design choice
+depends on a physical result. If a real-device failure reveals a missing GPUI
+event/IME primitive or a required input-architecture change, that failure must
+immediately be reclassified as a product-UI blocker rather than treated as a
+local fix-up.
+
 ## 6. Compositor-pixel and font acceptance plan
 
 ### Test scene and installed fonts
@@ -686,6 +747,13 @@ product shell is allowed to start after the above conditions:
 7. same-host compositor-pixel capture covers the required glyph/layout cases,
    with Powerline and color emoji limitations called out where fixtures are
    unavailable.
+
+For Vulkan and clipboard, “closed” at the product-UI boundary means that the
+policy/boundary is approved and the runtime status is explicit; it does not
+mean the mitigation implementation is complete. The opt-in Vulkan path and
+the asynchronous clipboard implementation remain implementation/revalidation
+work before release. A deferred Wayland read must stay visibly deferred and
+must never fall back to a blocking event-thread call.
 
 ### MAY REMAIN RELEASE FOLLOW-UP
 
@@ -877,5 +945,5 @@ acceptance hold remains in force until that work and the physical/compositor
 gates are independently proven.
 
 ```text
-DESIGN GATE: READY FOR MITIGATION IMPLEMENTATION
+DESIGN GATE: READY FOR FRAME-LOOP IMPLEMENTATION
 ```
