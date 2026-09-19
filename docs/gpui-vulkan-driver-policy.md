@@ -50,15 +50,23 @@ initialization begins.
 
 The private marker is
 `TERMSTEAD_INTERNAL_VULKAN_POLICY_APPLIED`. The child sees the marker,
-validates the candidate set, and proceeds without a second re-exec. The
-marker is not a user configuration option.
+verifies that the requested CLI values are present verbatim in the two loader
+variables, validates the candidate set, and proceeds without a second
+re-exec. A marker value other than `1`, or a manually supplied marker without
+matching applied values, cannot silently skip a requested policy. The marker
+is not a user configuration option.
 
-The Linux preflight only rejects an explicit select/disable combination when
-the standard manifest directories visible to the process contain no possible
-manifest candidate. It is not a second loader implementation: the loader
-still owns discovery, glob interpretation, ICD loading, and physical-device
-availability. If the preflight cannot observe any standard manifest
-directory, it does not make a portability claim and lets the loader decide.
+The Linux preflight only rejects an explicit `select` value when the standard
+manifest directories visible to the process contain no possible manifest
+candidate. `disable` is not applied to this check: the loader evaluates
+disable before select and can re-enable a disabled driver when it matches the
+select filter. A disable-only value, including one matching no manifest, is
+therefore allowed through to the loader. The preflight is not a second loader
+implementation: the loader still owns discovery, glob interpretation, ICD
+loading, and physical-device availability. If the preflight cannot observe any
+standard manifest directory, or the select syntax is outside the loader's
+limited glob forms, it does not make a portability claim and lets the loader
+decide.
 
 ## Policy outcomes
 
@@ -69,20 +77,26 @@ directory, it does not make a portability claim and lets the loader decide.
 | disable only | self re-exec with exact `VK_LOADER_DRIVERS_DISABLE` value |
 | select and disable | self re-exec with both exact values |
 | existing explicit Vulkan environment, no CLI filter | launch normally; preserve it |
-| existing explicit Vulkan environment plus CLI filter | clear conflict error; do not override or combine |
+| existing explicit driver-discovery environment plus CLI filter | clear conflict error; do not override or combine |
+| existing physical-device environment plus CLI filter | re-exec; preserve the physical-device policy and let the loader apply each policy at its own stage |
 | re-exec marker present | no second re-exec; continue to GPUI |
 | empty or whitespace-only CLI value | clear validation error before re-exec |
-| no selected manifest candidate | clear validation error before GPUI |
+| known-form select with observed manifests but no matching candidate | clear validation error before GPUI |
+| disable-only value with no matching manifest | pass through; the loader disables nothing |
 | re-exec failure | clear OS error and non-zero exit |
 
-The conflict policy is deliberately explicit. A user/admin environment is
-more authoritative than a Termstead convenience option; the user must remove
-the conflicting CLI option or environment variable rather than receive a
-silently combined policy.
+The conflict policy is deliberately explicit for driver discovery. A
+user/admin driver environment is more authoritative than a Termstead
+convenience option; the user must remove the conflicting CLI option or
+environment variable rather than receive a silently combined policy. Physical
+device ordering and ID filters are a separate loader stage, so they are
+preserved and may coexist with a Termstead driver-manifest filter.
 
 ## Environment precedence
 
-Termstead checks for the presence, including an explicitly empty value, of:
+Termstead treats these driver-discovery variables as conflicting when a CLI
+driver-manifest filter is requested. Presence includes an explicitly empty
+value:
 
 ```text
 VK_DRIVER_FILES
@@ -90,15 +104,28 @@ VK_ICD_FILENAMES
 VK_ADD_DRIVER_FILES
 VK_LOADER_DRIVERS_SELECT
 VK_LOADER_DRIVERS_DISABLE
+```
+
+These physical-device variables are preserved and do not conflict with a
+Termstead driver-manifest filter:
+
+```text
 VK_LOADER_DEVICE_SELECT
+VK_LOADER_DEVICE_ID_FILTER
+VK_LOADER_VENDOR_ID_FILTER
+VK_LOADER_DRIVER_ID_FILTER
+VK_LOADER_DISABLE_SELECT
 ```
 
 The effective precedence is:
 
 ```text
-1. existing user/admin Vulkan driver or device policy
-2. explicit Termstead CLI filter, only when item 1 is absent
+1. existing user/admin Vulkan driver-discovery policy
+2. explicit Termstead driver-manifest filter, only when item 1 is absent
 3. normal Vulkan loader discovery
+
+Existing physical-device ordering, ID, and loader-sorting policies remain
+inherited unchanged and are applied by the loader after driver discovery.
 ```
 
 Other environment values, including `VK_LAYER_PATH`,
@@ -130,7 +157,15 @@ The official Khronos loader documentation states that:
   discovered manifests and require loader support built with Vulkan headers
   1.3.234 or later;
 - driver filters compare against manifest filenames, accept comma-delimited
-  values, and use case-insensitive limited glob matching;
+  values, and use case-insensitive limited glob matching (`string`, `string*`,
+  `*string`, or `*string*`);
+- disable filtering is evaluated before select filtering, so select can
+  re-enable a driver disabled by the other variable, and a disable glob that
+  matches nothing disables nothing;
+- `VK_LOADER_DEVICE_SELECT` reorders physical devices without removing them;
+  `VK_LOADER_DEVICE_ID_FILTER`, `VK_LOADER_VENDOR_ID_FILTER`, and
+  `VK_LOADER_DRIVER_ID_FILTER` filter physical devices and require loader
+  support built with Vulkan headers 1.4.326 or later; and
 - `VK_ICD_FILENAMES` is the older deprecated spelling; and
 - the loader ignores sensitive driver-file environment overrides for elevated
   privilege processes.
@@ -138,6 +173,23 @@ The official Khronos loader documentation states that:
 References: [LoaderDriverInterface](https://github.com/KhronosGroup/Vulkan-Loader/blob/main/docs/LoaderDriverInterface.md),
 [LoaderInterfaceArchitecture](https://github.com/KhronosGroup/Vulkan-Loader/blob/main/docs/LoaderInterfaceArchitecture.md),
 and [LoaderDebugging](https://github.com/KhronosGroup/Vulkan-Loader/blob/main/docs/LoaderDebugging.md).
+
+For Linux, the loader's standard manifest search roots are the XDG config and
+data homes/directories plus its compile-time system configuration roots. The
+corresponding `vulkan/icd.d` paths represented by this preflight are:
+
+```text
+$XDG_CONFIG_HOME/vulkan/icd.d       (fallback: $HOME/.config/vulkan/icd.d)
+$XDG_CONFIG_DIRS/*/vulkan/icd.d     (fallback: /etc/xdg/vulkan/icd.d)
+/usr/local/etc/vulkan/icd.d         (compile-time system-root candidate)
+/etc/vulkan/icd.d                   (compile-time extra-system-root candidate)
+$XDG_DATA_HOME/vulkan/icd.d         (fallback: $HOME/.local/share/vulkan/icd.d)
+$XDG_DATA_DIRS/*/vulkan/icd.d       (fallback: /usr/local/share and /usr/share)
+```
+
+The preflight only considers regular `.json` manifest files in those roots.
+It is intentionally conservative about XDG/elevated-privilege corner cases
+and does not claim to reproduce every distribution's loader build settings.
 
 The host manifest directory `/usr/share/vulkan/icd.d` contained:
 
@@ -196,9 +248,9 @@ The exact release feature builds completed successfully:
 
 | build | release binary bytes | resolved GPUI backend features | runtime smoke |
 | --- | ---: | --- | --- |
-| `--no-default-features --features wayland` | 24,387,200 | `wayland` only; no GPUI `x11` feature | PASS under Wayland |
-| `--no-default-features --features x11` | 23,819,840 | `x11` only; no GPUI `wayland` feature | PASS under X11 |
-| `--no-default-features --features "wayland x11"` | 26,288,768 | both explicitly enabled | PASS under Wayland |
+| `--no-default-features --features wayland` | 24,380,312 | `wayland` only; no GPUI `x11` feature | PASS under Wayland |
+| `--no-default-features --features x11` | 23,812,936 | `x11` only; no GPUI `wayland` feature | PASS under X11 |
+| `--no-default-features --features "wayland x11"` | 26,281,752 | both explicitly enabled | PASS under Wayland |
 
 The feature graph also showed `terminal-render/wayland` following the app's
 Wayland feature and `terminal-render/x11` following its X11 feature. No
@@ -281,6 +333,16 @@ combined RSS target of 60 MiB remains missed; the opt-in filtered mode is below
 the target at 43.6 MiB. This closes the memory hold item only for the explicit
 filtered mode.
 
+### Baseline shift from the prior gate
+
+The prior acceptance gate recorded a default combined RSS median of 92,048 KiB;
+this matched policy proof records 74,620 KiB for default discovery. The
+17,428 KiB difference is not attributed to the driver filter. The two gates did
+not preserve enough identical host/build/loader-residency context to explain
+the shift conclusively, so the current five-run matched matrix is the evidence
+used for this branch and the discrepancy remains an investigation item. It
+does not waive the unchanged 60 MiB combined-RSS target.
+
 ### Renderer and frame-loop regression
 
 Every final full-path run reported zero idle row-cache rebuilds and about
@@ -316,12 +378,17 @@ The bounded `--benchmark-vulkan-policy` diagnostic verified:
 - select, disable, and select-plus-disable: one re-exec, exact values visible
   in the child, and no second re-exec;
 - each of `VK_DRIVER_FILES`, `VK_ICD_FILENAMES`, `VK_ADD_DRIVER_FILES`,
-  `VK_LOADER_DRIVERS_SELECT`, `VK_LOADER_DRIVERS_DISABLE`, and
-  `VK_LOADER_DEVICE_SELECT`: preserved with no CLI and rejected as a clear
-  conflict when a CLI filter was also supplied;
+  `VK_LOADER_DRIVERS_SELECT`, and `VK_LOADER_DRIVERS_DISABLE`: preserved with
+  no CLI and rejected as a clear conflict when a CLI filter was also supplied;
+- `VK_LOADER_DEVICE_SELECT` and the physical-device ID filters: preserved and
+  allowed to coexist with a CLI driver filter;
 - whitespace-only CLI input: non-zero validation error; and
 - a no-match select filter: non-zero `termstead:` error before GPUI, with no
-  panic or silent fallback.
+  panic or silent fallback;
+- a disable-only no-match filter: allowed through without a preflight error;
+  the loader owns the resulting no-op; and
+- a select/disable overlap: the select candidate is not rejected merely
+  because the same manifest also matches the disable value.
 
 The application diagnostic labels loader honor as `unverified`; loader debug
 output and process/open maps are the acceptance evidence for actual loader
@@ -340,6 +407,14 @@ cross-host memory behavior, multi-GPU policy correctness, elevated-privilege
 behavior, or physical/compositor acceptance. Wayland external clipboard read
 remains deferred. The default system-discovery memory miss remains visible to
 the product gate.
+
+## Rollback
+
+The opt-in policy can be rolled back by reverting the policy commits and
+removing the two advanced CLI options from any acceptance/launcher invocation.
+Normal launches then return to inherited environment variables and system
+default discovery. No backend, renderer, Cargo, or process-wide environment
+change is required to roll it back.
 
 The next task is:
 

@@ -7,13 +7,20 @@ use std::path::PathBuf;
 
 pub(crate) const INTERNAL_POLICY_MARKER: &str = "TERMSTEAD_INTERNAL_VULKAN_POLICY_APPLIED";
 
-const DRIVER_ENVIRONMENT_NAMES: [&str; 6] = [
+const DRIVER_ENVIRONMENT_NAMES: [&str; 5] = [
     "VK_DRIVER_FILES",
     "VK_ICD_FILENAMES",
     "VK_ADD_DRIVER_FILES",
     "VK_LOADER_DRIVERS_SELECT",
     "VK_LOADER_DRIVERS_DISABLE",
+];
+
+const PHYSICAL_DEVICE_ENVIRONMENT_NAMES: [&str; 5] = [
     "VK_LOADER_DEVICE_SELECT",
+    "VK_LOADER_DEVICE_ID_FILTER",
+    "VK_LOADER_VENDOR_ID_FILTER",
+    "VK_LOADER_DRIVER_ID_FILTER",
+    "VK_LOADER_DISABLE_SELECT",
 ];
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -23,7 +30,6 @@ pub(crate) struct ExistingVulkanEnvironment {
     pub(crate) add_driver_files: bool,
     pub(crate) drivers_select: bool,
     pub(crate) drivers_disable: bool,
-    pub(crate) device_select: bool,
 }
 
 impl ExistingVulkanEnvironment {
@@ -34,7 +40,6 @@ impl ExistingVulkanEnvironment {
             add_driver_files: env::var_os("VK_ADD_DRIVER_FILES").is_some(),
             drivers_select: env::var_os("VK_LOADER_DRIVERS_SELECT").is_some(),
             drivers_disable: env::var_os("VK_LOADER_DRIVERS_DISABLE").is_some(),
-            device_select: env::var_os("VK_LOADER_DEVICE_SELECT").is_some(),
         }
     }
 
@@ -49,12 +54,18 @@ impl ExistingVulkanEnvironment {
             self.add_driver_files,
             self.drivers_select,
             self.drivers_disable,
-            self.device_select,
         ];
         DRIVER_ENVIRONMENT_NAMES
             .into_iter()
             .zip(present)
             .filter_map(|(name, is_present)| is_present.then_some(name))
+            .collect()
+    }
+
+    pub(crate) fn physical_device_names() -> Vec<&'static str> {
+        PHYSICAL_DEVICE_ENVIRONMENT_NAMES
+            .into_iter()
+            .filter(|name| env::var_os(name).is_some())
             .collect()
     }
 }
@@ -98,6 +109,33 @@ pub(crate) fn resolve(
     })
 }
 
+/// Verify that the private marker is accompanied by the exact filter values
+/// that the parent process intended to apply. This prevents a manually set
+/// marker from silently skipping a requested CLI policy.
+pub(crate) fn validate_applied_filter_environment(
+    select: Option<&str>,
+    disable: Option<&str>,
+) -> Result<(), String> {
+    for (option, requested, variable) in [
+        ("--vulkan-driver-select", select, "VK_LOADER_DRIVERS_SELECT"),
+        (
+            "--vulkan-driver-disable",
+            disable,
+            "VK_LOADER_DRIVERS_DISABLE",
+        ),
+    ] {
+        let Some(requested) = requested else {
+            continue;
+        };
+        if env::var(variable).ok().as_deref() != Some(requested) {
+            return Err(format!(
+                "internal Vulkan policy marker is missing the applied value for {option}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Reject a select filter that cannot leave any discovered driver manifest for
 /// the loader to use. This is deliberately only a preflight for the explicit
 /// Termstead select option; the loader remains authoritative for discovery,
@@ -116,11 +154,18 @@ pub(crate) fn validate_select_candidates(
         return Ok(());
     }
 
-    let has_candidate = manifests.iter().any(|filename| {
-        matches_filter(select, filename)
-            && disable.is_none_or(|disable| !matches_filter(disable, filename))
-    });
-    if has_candidate {
+    let mut has_unknown_pattern = false;
+    let has_candidate = manifests
+        .iter()
+        .any(|filename| match matches_filter(select, filename) {
+            Some(true) => true,
+            Some(false) => false,
+            None => {
+                has_unknown_pattern = true;
+                false
+            }
+        });
+    if has_candidate || has_unknown_pattern {
         return Ok(());
     }
 
@@ -147,31 +192,21 @@ fn discovered_manifest_names() -> HashSet<String> {
         }
     };
 
-    if let Some(config_home) = env::var_os("XDG_CONFIG_HOME") {
-        add_base(config_home.into());
-    } else if let Some(home) = env::var_os("HOME") {
-        add_base(PathBuf::from(home).join(".config"));
+    if let Some(config_home) = home_directory("XDG_CONFIG_HOME", ".config") {
+        add_base(config_home);
     }
     for path in path_list("XDG_CONFIG_DIRS", "/etc/xdg") {
         add_base(path);
     }
 
-    if let Some(data_home) = env::var_os("XDG_DATA_HOME") {
-        add_base(data_home.into());
-    } else if let Some(home) = env::var_os("HOME") {
-        add_base(PathBuf::from(home).join(".local/share"));
+    if let Some(data_home) = home_directory("XDG_DATA_HOME", ".local/share") {
+        add_base(data_home);
     }
     for path in path_list("XDG_DATA_DIRS", "/usr/local/share:/usr/share") {
         add_base(path);
     }
 
-    for directory in [
-        "/etc/vulkan/icd.d",
-        "/usr/local/share/vulkan/icd.d",
-        "/usr/share/vulkan/icd.d",
-        "/var/lib/flatpak/exports/share/vulkan/icd.d",
-        "/var/lib/snapd/desktop/vulkan/icd.d",
-    ] {
+    for directory in ["/usr/local/etc/vulkan/icd.d", "/etc/vulkan/icd.d"] {
         directories.insert(PathBuf::from(directory));
     }
 
@@ -183,8 +218,22 @@ fn discovered_manifest_names() -> HashSet<String> {
                 .flatten()
                 .filter_map(Result::ok)
         })
+        .filter(|entry| entry.path().is_file())
         .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|filename| filename.to_ascii_lowercase().ends_with(".json"))
         .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn home_directory(variable: &str, suffix: &str) -> Option<PathBuf> {
+    env::var_os(variable)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var_os("HOME")
+                .filter(|value| !value.is_empty())
+                .map(|home| PathBuf::from(home).join(suffix))
+        })
 }
 
 #[cfg(target_os = "linux")]
@@ -202,42 +251,50 @@ fn path_list(variable: &str, fallback: &str) -> impl Iterator<Item = PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-fn matches_filter(filter: &str, filename: &str) -> bool {
-    filter
-        .split(',')
-        .any(|pattern| matches_glob(pattern, filename))
+fn matches_filter(filter: &str, filename: &str) -> Option<bool> {
+    let mut unknown_pattern = false;
+    for pattern in filter.split(',') {
+        match matches_glob(pattern, filename) {
+            Some(true) => return Some(true),
+            Some(false) => {}
+            None => unknown_pattern = true,
+        }
+    }
+    if unknown_pattern { None } else { Some(false) }
 }
 
 #[cfg(target_os = "linux")]
-fn matches_glob(pattern: &str, filename: &str) -> bool {
-    let pattern: Vec<char> = pattern.to_ascii_lowercase().chars().collect();
-    let filename: Vec<char> = filename.to_ascii_lowercase().chars().collect();
-    let mut pattern_index = 0;
-    let mut filename_index = 0;
-    let mut last_star = None;
-    let mut star_match = 0;
+fn matches_glob(pattern: &str, filename: &str) -> Option<bool> {
+    if pattern.is_empty()
+        || pattern
+            .chars()
+            .any(|character| matches!(character, '?' | '[' | ']'))
+    {
+        return None;
+    }
 
-    while filename_index < filename.len() {
-        if pattern_index < pattern.len() && pattern[pattern_index] == filename[filename_index] {
-            pattern_index += 1;
-            filename_index += 1;
-        } else if pattern_index < pattern.len() && pattern[pattern_index] == '*' {
-            last_star = Some(pattern_index);
-            pattern_index += 1;
-            star_match = filename_index;
-        } else if let Some(star_index) = last_star {
-            pattern_index = star_index + 1;
-            star_match += 1;
-            filename_index = star_match;
-        } else {
-            return false;
+    let star_count = pattern.bytes().filter(|byte| *byte == b'*').count();
+    let pattern = pattern.to_ascii_lowercase();
+    let filename = filename.to_ascii_lowercase();
+
+    match star_count {
+        0 => Some(pattern == filename),
+        1 if pattern.starts_with('*') => {
+            Some(filename.ends_with(pattern.strip_prefix('*').unwrap()))
         }
+        1 if pattern.ends_with('*') => {
+            Some(filename.starts_with(pattern.strip_suffix('*').unwrap()))
+        }
+        2 if pattern.starts_with('*') && pattern.ends_with('*') => Some(
+            filename.contains(
+                pattern
+                    .strip_prefix('*')
+                    .and_then(|value| value.strip_suffix('*'))
+                    .unwrap(),
+            ),
+        ),
+        _ => None,
     }
-
-    while pattern_index < pattern.len() && pattern[pattern_index] == '*' {
-        pattern_index += 1;
-    }
-    pattern_index == pattern.len()
 }
 
 fn validate_filter(option: &str, value: Option<&str>) -> Result<(), String> {
@@ -326,10 +383,6 @@ mod tests {
                 drivers_disable: true,
                 ..clean_environment()
             },
-            ExistingVulkanEnvironment {
-                device_select: true,
-                ..clean_environment()
-            },
         ];
 
         for environment in environments {
@@ -369,11 +422,39 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn manifest_globs_match_case_insensitively_and_support_lists() {
-        assert!(matches_filter(
-            "*PRIMARY*,secondary.json",
-            "primary_icd.json"
-        ));
-        assert!(matches_filter("*PRIMARY*,secondary.json", "secondary.json"));
-        assert!(!matches_filter("*PRIMARY*,secondary.json", "other.json"));
+        assert_eq!(
+            matches_filter("*PRIMARY*,secondary.json", "primary_icd.json"),
+            Some(true)
+        );
+        assert_eq!(
+            matches_filter("*PRIMARY*,secondary.json", "secondary.json"),
+            Some(true)
+        );
+        assert_eq!(
+            matches_filter("*PRIMARY*,secondary.json", "other.json"),
+            Some(false)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn manifest_globs_follow_the_loader_limited_forms() {
+        assert_eq!(
+            matches_filter("intel_icd.json", "intel_icd.json"),
+            Some(true)
+        );
+        assert_eq!(matches_filter("intel*", "intel_icd.json"), Some(true));
+        assert_eq!(matches_filter("intel*", "radeon_icd.json"), Some(false));
+        assert_eq!(matches_filter("*icd.json", "intel_icd.json"), Some(true));
+        assert_eq!(matches_filter("*tel_icd.*", "intel_icd.json"), Some(true));
+        assert_eq!(matches_filter("*intel*", "intel_icd.json"), Some(true));
+        assert_eq!(matches_filter("intel*icd", "intel_icd.json"), None);
+        assert_eq!(matches_filter("intel?", "intel_icd.json"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn disable_only_no_match_does_not_fail_select_preflight() {
+        assert_eq!(validate_select_candidates(None, Some("*missing*")), Ok(()));
     }
 }

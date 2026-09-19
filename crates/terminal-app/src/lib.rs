@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::env;
+use std::ffi::OsStr;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -439,34 +440,46 @@ pub struct AppArgs {
 
 fn apply_vulkan_policy(args: &AppArgs) -> Result<(), String> {
     let existing = ExistingVulkanEnvironment::from_process();
-    let internal_marker = env::var_os(vulkan_policy::INTERNAL_POLICY_MARKER).is_some();
+    let physical_device_environment = ExistingVulkanEnvironment::physical_device_names();
+    let internal_marker =
+        env::var_os(vulkan_policy::INTERNAL_POLICY_MARKER).as_deref() == Some(OsStr::new("1"));
     let resolution = vulkan_policy::resolve(
         args.vulkan_driver_select.as_deref(),
         args.vulkan_driver_disable.as_deref(),
         existing,
         internal_marker,
     );
+    if internal_marker {
+        vulkan_policy::validate_applied_filter_environment(
+            args.vulkan_driver_select.as_deref(),
+            args.vulkan_driver_disable.as_deref(),
+        )?;
+    }
 
     if args.benchmark_instrumentation || args.benchmark_vulkan_policy {
         match &resolution {
             Ok(PolicyResolution::LaunchNormally) if internal_marker => eprintln!(
-                "TERMSTEAD_VULKAN_POLICY action=continue_after_reexec marker=true loader_honored=unverified applied_select={} applied_disable={}",
+                "TERMSTEAD_VULKAN_POLICY action=continue_after_reexec marker=true loader_honored=unverified physical={} applied_select={} applied_disable={}",
+                physical_device_environment.join(","),
                 env::var("VK_LOADER_DRIVERS_SELECT").unwrap_or_else(|_| "<unset>".to_owned()),
                 env::var("VK_LOADER_DRIVERS_DISABLE").unwrap_or_else(|_| "<unset>".to_owned()),
             ),
             Ok(PolicyResolution::LaunchNormally) => eprintln!(
-                "TERMSTEAD_VULKAN_POLICY action=normal requested=false existing={} marker=false",
-                existing.names().join(",")
+                "TERMSTEAD_VULKAN_POLICY action=normal requested=false existing={} physical={} marker=false",
+                existing.names().join(","),
+                physical_device_environment.join(",")
             ),
             Ok(PolicyResolution::ReExec { select, disable }) => eprintln!(
-                "TERMSTEAD_VULKAN_POLICY action=reexec requested=true existing={} marker=false loader_honored=unverified select={} disable={}",
+                "TERMSTEAD_VULKAN_POLICY action=reexec requested=true existing={} physical={} marker=false loader_honored=unverified select={} disable={}",
                 existing.names().join(","),
+                physical_device_environment.join(","),
                 select.as_deref().unwrap_or("<unset>"),
                 disable.as_deref().unwrap_or("<unset>"),
             ),
             Err(error) => eprintln!(
-                "TERMSTEAD_VULKAN_POLICY action=conflict requested=true existing={} marker={} error={error}",
+                "TERMSTEAD_VULKAN_POLICY action=conflict requested=true existing={} physical={} marker={} error={error}",
                 existing.names().join(","),
+                physical_device_environment.join(","),
                 internal_marker,
             ),
         }
