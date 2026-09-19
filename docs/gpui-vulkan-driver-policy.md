@@ -268,80 +268,91 @@ reported as below measurement resolution.
 
 ### CPU runs
 
-The values below are GUI `utime/stime` ticks and daemon `utime/stime` ticks;
-the raw tick total is the GUI total. Daemon CPU is reported separately.
+The values below are the post-review five-run confirmation set. They are GUI
+`utime/stime` ticks and daemon `utime/stime` ticks; the raw tick total is the
+GUI total. Daemon CPU is reported separately. The filtered runs passed the
+literal external `*intel_icd.json` value through one self re-exec.
 
 | mode/run | elapsed s | GUI u/s ticks | GUI CPU | daemon u/s ticks | daemon CPU |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| default 1 | 30.341 | 1/1 (2) | 0.066% | 2/0 (2) | 0.066% |
-| default 2 | 30.270 | 1/0 (1) | 0.033% | 2/0 (2) | 0.066% |
-| default 3 | 29.942 | 1/0 (1) | 0.033% | 1/0 (1) | 0.033% |
-| default 4 | 30.038 | 3/2 (5) | 0.166% | 2/0 (2) | 0.067% |
-| default 5 | 30.285 | 0/1 (1) | 0.033% | 1/0 (1) | 0.033% |
-| filtered 1 | 30.196 | 0/1 (1) | 0.033% | 2/0 (2) | 0.066% |
-| filtered 2 | 30.405 | 0/1 (1) | 0.033% | 2/0 (2) | 0.066% |
-| filtered 3 | 30.252 | 0/0 (0) | below resolution (<0.033%) | 1/0 (1) | 0.033% |
-| filtered 4 | 30.360 | 2/2 (4) | 0.132% | 1/1 (2) | 0.066% |
-| filtered 5 | 30.357 | 1/1 (2) | 0.066% | 1/0 (1) | 0.033% |
+| default 1 | 30.013 | 1/0 (1) | 0.033% | 2/0 (2) | 0.067% |
+| default 2 | 29.862 | 1/0 (1) | 0.033% | 1/0 (1) | 0.033% |
+| default 3 | 30.336 | 1/0 (1) | 0.033% | 1/0 (1) | 0.033% |
+| default 4 | 30.001 | 1/1 (2) | 0.067% | 1/0 (1) | 0.033% |
+| default 5 | 30.149 | 0/1 (1) | 0.033% | 1/0 (1) | 0.033% |
+| filtered 1 | 30.200 | 0/1 (1) | 0.033% | 1/0 (1) | 0.033% |
+| filtered 2 | 30.115 | 1/1 (2) | 0.066% | 1/0 (1) | 0.033% |
+| filtered 3 | 30.141 | 0/1 (1) | 0.033% | 2/0 (2) | 0.066% |
+| filtered 4 | 30.178 | 1/1 (2) | 0.066% | 1/0 (1) | 0.033% |
+| filtered 5 | 30.138 | 0/0 (0) | below resolution (<0.033%) | 1/0 (1) | 0.033% |
 
-Across the five default runs, GUI CPU was median 0.033% with a 0.033–0.166%
-range; daemon CPU was median 0.066% with a 0.033–0.067% range. Across the five
+Across the five default runs, GUI CPU was median 0.033% with a 0.033–0.067%
+range; daemon CPU was median 0.033% with a 0.033–0.067% range. Across the five
 filtered runs, GUI CPU was median 0.033% with one sample below the 0.033%
-resolution and a maximum of 0.132%; daemon CPU was median 0.066% with a
-0.033–0.066% range. The full-product idle CPU target is met.
+resolution and a maximum of 0.066%; daemon CPU was median 0.033% with a
+0.033–0.066% range. Combined GUI plus daemon CPU was median 0.099% for the
+filtered set (0.033–0.100% range). The full-product idle CPU target is met.
 
 ### Memory runs
 
 Each value is the median long-idle sample for that run, in KiB. PSS is
 reported for attribution; the unchanged acceptance target is combined RSS.
+This is the post-review five-run confirmation set, using a fresh process for
+each default and filtered full-path run.
 
 | mode/run | GUI RSS/PSS | daemon RSS/PSS | shell RSS/PSS | combined RSS |
 | --- | ---: | ---: | ---: | ---: |
-| default 1 | 58,876 / 53,644 | 7,192 / 5,006 | 8,552 / 4,792 | 74,620 |
-| default 2 | 58,996 / 53,633 | 7,420 / 5,232 | 8,564 / 4,790 | 74,980 |
-| default 3 | 58,948 / 53,660 | 7,336 / 5,192 | 8,572 / 4,792 | 74,856 |
-| default 4 | 58,656 / 53,319 | 7,240 / 5,057 | 8,572 / 4,806 | 74,468 |
-| default 5 | 58,588 / 53,393 | 7,436 / 5,249 | 8,584 / 4,817 | 74,608 |
-| filtered 1 | 28,684 / 23,272 | 7,436 / 5,248 | 8,544 / 4,754 | 44,664 |
-| filtered 2 | 28,544 / 23,158 | 7,436 / 5,248 | 8,564 / 4,771 | 44,544 |
-| filtered 3 | 28,648 / 23,261 | 7,412 / 5,224 | 8,572 / 4,790 | 44,632 |
-| filtered 4 | 28,608 / 23,177 | 7,472 / 5,284 | 8,572 / 4,764 | 44,652 |
-| filtered 5 | 28,580 / 23,224 | 7,420 / 5,232 | 8,580 / 4,780 | 44,580 |
+| default 1 | 76,184 / 61,565 | 7,496 / 5,307 | 8,516 / 4,940 | 92,196 |
+| default 2 | 75,480 / 61,627 | 7,264 / 5,074 | 8,544 / 4,951 | 91,288 |
+| default 3 | 75,752 / 61,952 | 7,424 / 5,237 | 8,548 / 4,951 | 91,724 |
+| default 4 | 75,976 / 62,129 | 7,412 / 5,221 | 8,544 / 4,949 | 91,932 |
+| default 5 | 75,948 / 62,060 | 7,452 / 5,261 | 8,540 / 4,934 | 91,940 |
+| filtered 1 | 29,372 / 24,206 | 7,432 / 5,243 | 8,504 / 4,913 | 45,308 |
+| filtered 2 | 28,564 / 23,411 | 7,428 / 5,237 | 8,516 / 4,943 | 44,508 |
+| filtered 3 | 28,760 / 23,613 | 7,432 / 5,241 | 8,516 / 4,948 | 44,708 |
+| filtered 4 | 28,528 / 23,368 | 7,428 / 5,237 | 8,524 / 4,945 | 44,480 |
+| filtered 5 | 28,372 / 23,311 | 7,432 / 5,241 | 8,532 / 4,949 | 44,336 |
 
 Medians across the five runs were:
 
 | mode | GUI RSS/PSS | daemon RSS/PSS | shell RSS/PSS | combined RSS/PSS |
 | --- | ---: | ---: | ---: | ---: |
-| default | 58,876 / 53,633 | 7,336 / 5,192 | 8,572 / 4,792 | 74,620 / 63,459 |
-| filtered | 28,608 / 23,224 | 7,436 / 5,248 | 8,572 / 4,771 | 44,632 / 33,236 |
+| default | 75,948 / 61,952 | 7,424 / 5,237 | 8,544 / 4,949 | 91,932 / 72,140 |
+| filtered | 28,564 / 23,411 | 7,432 / 5,241 | 8,516 / 4,945 | 44,508 / 33,591 |
+
+The combined RSS range was 91,288–92,196 KiB for default discovery and
+44,336–45,308 KiB for filtered discovery. The combined PSS range was
+71,652–72,299 KiB and 33,501–34,362 KiB respectively.
 
 The remaining `smaps_rollup` fields are shown as median `[min, max]` across
 the five per-run medians, in KiB:
 
 | mode/process | Private_Clean | Private_Dirty | Anonymous | Shared_Clean | Shared_Dirty |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| default GUI | 42,496 [42,284, 42,692] | 10,692 [10,660, 10,772] | 10,688 [10,656, 10,768] | 5,576 [5,480, 5,712] | 16 [16, 16] |
-| default daemon | 1,296 [1,280, 1,332] | 3,880 [3,708, 3,936] | 3,880 [3,708, 3,936] | 2,204 [2,160, 2,204] | 0 [0, 0] |
-| default shell | 116 [116, 140] | 4,296 [4,296, 4,300] | 4,296 [4,296, 4,300] | 4,144 [4,140, 4,160] | 0 [0, 0] |
-| filtered GUI | 16,308 [16,280, 16,368] | 6,488 [6,412, 6,540] | 6,488 [6,412, 6,540] | 5,780 [5,748, 5,824] | 20 [20, 20] |
-| filtered daemon | 1,296 [1,268, 1,328] | 3,936 [3,936, 3,940] | 3,936 [3,936, 3,940] | 2,204 [2,204, 2,204] | 0 [0, 0] |
-| filtered shell | 116 [116, 136] | 4,300 [4,292, 4,300] | 4,300 [4,292, 4,300] | 4,144 [4,132, 4,164] | 0 [0, 0] |
+| default GUI | 42,512 [39,520, 42,760] | 10,660 [9,948, 10,756] | 10,660 [9,948, 10,756] | 22,564 [22,488, 24,236] | 20 [20, 20] |
+| default daemon | 1,312 [1,272, 1,352] | 3,936 [3,712, 3,940] | 3,936 [3,712, 3,940] | 2,204 [2,200, 2,204] | 0 [0, 0] |
+| default shell | 228 [220, 252] | 4,296 [4,292, 4,300] | 4,296 [4,292, 4,300] | 4,016 [3,972, 4,024] | 0 [0, 0] |
+| filtered GUI | 16,700 [16,576, 17,352] | 6,492 [6,464, 6,568] | 6,492 [6,464, 6,568] | 5,380 [5,288, 5,432] | 20 [20, 20] |
+| filtered daemon | 1,292 [1,288, 1,292] | 3,936 [3,936, 3,936] | 3,936 [3,936, 3,936] | 2,204 [2,204, 2,204] | 0 [0, 0] |
+| filtered shell | 244 [220, 244] | 4,296 [4,292, 4,296] | 4,296 [4,292, 4,296] | 3,992 [3,976, 4,004] | 0 [0, 0] |
 
-The filtered control reduced median GUI RSS by 30,268 KiB (51.41%), combined
-RSS by 29,988 KiB (40.19%), and GUI PSS by 30,409 KiB (56.70%). The default
-combined RSS target of 60 MiB remains missed; the opt-in filtered mode is below
-the target at 43.6 MiB. This closes the memory hold item only for the explicit
-filtered mode.
+The filtered control reduced median GUI RSS by 47,384 KiB (62.39%), combined
+RSS by 47,424 KiB (51.59%), and GUI PSS by 38,541 KiB (62.21%). The default
+combined RSS target of 60 MiB remains missed at 89.8 MiB; the opt-in filtered
+mode is below the target at 43.5 MiB. This closes the memory hold item only for
+the explicit filtered mode.
 
 ### Baseline shift from the prior gate
 
 The prior acceptance gate recorded a default combined RSS median of 92,048 KiB;
-this matched policy proof records 74,620 KiB for default discovery. The
-17,428 KiB difference is not attributed to the driver filter. The two gates did
-not preserve enough identical host/build/loader-residency context to explain
-the shift conclusively, so the current five-run matched matrix is the evidence
-used for this branch and the discrepancy remains an investigation item. It
-does not waive the unchanged 60 MiB combined-RSS target.
+the first policy-proof matrix recorded 74,620 KiB, while this post-review
+five-run rerun recorded 91,932 KiB. The fresh rerun therefore reproduces the
+older roughly-90 MiB baseline; it does not explain why the earlier policy-proof
+matrix was lower. The difference remains unresolved host/build/loader-residency
+variance and is not attributed to the driver filter. The current rerun is the
+primary final target evidence, while the earlier 74,620/44,632 table remains a
+historical matched comparison in branch history. It does not waive the
+unchanged 60 MiB combined-RSS target.
 
 ### Renderer and frame-loop regression
 
