@@ -263,6 +263,18 @@ Medians across the five runs were:
 | default | 58,876 / 53,633 | 7,336 / 5,192 | 8,572 / 4,792 | 74,620 / 63,459 |
 | filtered | 28,608 / 23,224 | 7,436 / 5,248 | 8,572 / 4,771 | 44,632 / 33,236 |
 
+The remaining `smaps_rollup` fields are shown as median `[min, max]` across
+the five per-run medians, in KiB:
+
+| mode/process | Private_Clean | Private_Dirty | Anonymous | Shared_Clean | Shared_Dirty |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| default GUI | 42,496 [42,284, 42,692] | 10,692 [10,660, 10,772] | 10,688 [10,656, 10,768] | 5,576 [5,480, 5,712] | 16 [16, 16] |
+| default daemon | 1,296 [1,280, 1,332] | 3,880 [3,708, 3,936] | 3,880 [3,708, 3,936] | 2,204 [2,160, 2,204] | 0 [0, 0] |
+| default shell | 116 [116, 140] | 4,296 [4,296, 4,300] | 4,296 [4,296, 4,300] | 4,144 [4,140, 4,160] | 0 [0, 0] |
+| filtered GUI | 16,308 [16,280, 16,368] | 6,488 [6,412, 6,540] | 6,488 [6,412, 6,540] | 5,780 [5,748, 5,824] | 20 [20, 20] |
+| filtered daemon | 1,296 [1,268, 1,328] | 3,936 [3,936, 3,940] | 3,936 [3,936, 3,940] | 2,204 [2,204, 2,204] | 0 [0, 0] |
+| filtered shell | 116 [116, 136] | 4,300 [4,292, 4,300] | 4,300 [4,292, 4,300] | 4,144 [4,132, 4,164] | 0 [0, 0] |
+
 The filtered control reduced median GUI RSS by 30,268 KiB (51.41%), combined
 RSS by 29,988 KiB (40.19%), and GUI PSS by 30,409 KiB (56.70%). The default
 combined RSS target of 60 MiB remains missed; the opt-in filtered mode is below
