@@ -20,6 +20,8 @@ pub(crate) use platform::*;
 pub(crate) use text_system::*;
 #[cfg(feature = "wayland")]
 pub(crate) use wayland::*;
+#[cfg(feature = "clipboard-test-support")]
+pub use wayland::clipboard_read_text_for_tests;
 #[cfg(feature = "x11")]
 pub(crate) use x11::*;
 

@@ -19,6 +19,8 @@ use gpui::{
     MouseUpEvent, Point, Render, ScrollDelta, ScrollWheelEvent, Subscription, Timer,
     UTF16Selection, Window, WindowBounds, WindowOptions, canvas, div, prelude::*, px, rgb, size,
 };
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+use gpui::{ClipboardReadCancellation, ClipboardReadError, ClipboardReadOptions};
 use terminal_core::{
     AcquireControlRequest, AcquireControlResponse, AttachSessionRequest, AttachSessionResponse,
     CellWire, ColorWire, CreateSessionRequest, CreateSessionResponse, CursorWire,
@@ -50,6 +52,12 @@ const IPC_IO_TIMEOUT: Duration = Duration::from_millis(500);
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(60);
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
 const CLIPBOARD_TEST_TEXT: &str = "termstead clipboard viability";
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+struct ActiveClipboardRead {
+    request_id: u64,
+    cancellation: ClipboardReadCancellation,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum BenchmarkMode {
@@ -394,8 +402,6 @@ pub struct AppArgs {
     #[arg(long)]
     pub exit_after_ms: Option<u64>,
     /// Exercise the GPUI clipboard write and semantic PasteRequest path.
-    /// The synchronous Wayland read exposed by GPUI 0.2.2 is intentionally
-    /// not invoked by this bounded probe; see `clipboard_test`.
     #[arg(long)]
     pub clipboard_test: bool,
     /// Advanced Vulkan loader filter matching comma-separated driver-manifest filename
@@ -436,6 +442,15 @@ pub struct AppArgs {
     /// Benchmark-only bounded sequence of 100 programmatic window resizes.
     #[arg(long, hide = true)]
     pub benchmark_rapid_resize: bool,
+    /// Benchmark-only delayed paste trigger for external clipboard-owner acceptance.
+    #[arg(long, hide = true)]
+    pub benchmark_clipboard_paste_after_ms: Option<u64>,
+    /// Benchmark-only repeated external paste trigger for resource acceptance.
+    #[arg(long, hide = true)]
+    pub benchmark_clipboard_paste_count: Option<u16>,
+    /// Delay between benchmark-only repeated external paste requests.
+    #[arg(long, hide = true, default_value_t = 50)]
+    pub benchmark_clipboard_paste_interval_ms: u64,
 }
 
 fn apply_vulkan_policy(args: &AppArgs) -> Result<(), String> {
@@ -1156,6 +1171,10 @@ struct TermsteadView {
     started: Instant,
     startup_reported: bool,
     status: Option<String>,
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    next_clipboard_request_id: u64,
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    active_clipboard_read: Option<ActiveClipboardRead>,
     _subscriptions: Vec<Subscription>,
     recent_paint_stats: VecDeque<PaintStats>,
 }
@@ -1193,6 +1212,10 @@ impl TermsteadView {
             started,
             startup_reported: false,
             status: None,
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            next_clipboard_request_id: 0,
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            active_clipboard_read: None,
             _subscriptions: Vec::new(),
             recent_paint_stats: VecDeque::with_capacity(16),
         };
@@ -1367,7 +1390,7 @@ impl TermsteadView {
             if event.keystroke.key.eq_ignore_ascii_case("c") {
                 self.copy_test_clipboard(cx);
             } else {
-                self.paste_clipboard(cx);
+                self.paste_clipboard(_window, cx);
             }
             return;
         }
@@ -1568,33 +1591,14 @@ impl TermsteadView {
         }))
     }
 
-    fn clipboard_test(&mut self, cx: &mut Context<Self>) {
+    fn clipboard_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(
             CLIPBOARD_TEST_TEXT.to_owned(),
         ));
-
-        if gpui::guess_compositor() == "Wayland" {
-            // GPUI 0.2.2 implements Wayland reads by synchronously draining a
-            // pipe serviced by the same event loop. A read from an unresolved
-            // external offer can therefore block the GPUI event thread. Keep
-            // the viability probe bounded and exercise the authoritative paste
-            // path with its known test payload; the real read remains an
-            // explicit follow-up for a newer/asynchronous GPUI clipboard API.
-            eprintln!(
-                "TERMSTEAD_CLIPBOARD_TEST wrote={CLIPBOARD_TEST_TEXT:?} read_back=NOT_ATTEMPTED_WAYLAND_GPUI_0_2_2 primary_selection=SUPPORTED_API_NOT_TESTED paste_path=KNOWN_TEST_TEXT"
-            );
-            self.worker
-                .send(WorkerCommand::Paste(CLIPBOARD_TEST_TEXT.to_owned()));
-            return;
-        }
-
-        let read_back = cx.read_from_clipboard().and_then(|item| item.text());
         eprintln!(
-            "TERMSTEAD_CLIPBOARD_TEST wrote={CLIPBOARD_TEST_TEXT:?} read_back={read_back:?} primary_selection=SUPPORTED_API_NOT_TESTED"
+            "TERMSTEAD_CLIPBOARD_TEST wrote=true async_read=true primary_selection=SUPPORTED_API_NOT_TESTED"
         );
-        if let Some(text) = read_back {
-            self.worker.send(WorkerCommand::Paste(text));
-        }
+        self.paste_clipboard(window, cx);
     }
 
     fn copy_test_clipboard(&self, cx: &mut Context<Self>) {
@@ -1604,25 +1608,98 @@ impl TermsteadView {
         eprintln!("TERMSTEAD_CLIPBOARD copy_action=WRITE text={CLIPBOARD_TEST_TEXT:?}");
     }
 
-    fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
-        if gpui::guess_compositor() == "Wayland" {
-            let message =
-                "clipboard read is deferred: GPUI 0.2.2 Wayland API is synchronous and may block";
-            self.status = Some(message.to_owned());
-            eprintln!("TERMSTEAD_CLIPBOARD paste_action=UNAVAILABLE reason={message}");
+    fn paste_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        {
+            if let Some(active) = self.active_clipboard_read.take() {
+                active.cancellation.cancel();
+            }
+            self.next_clipboard_request_id = self.next_clipboard_request_id.wrapping_add(1);
+            let request_id = self.next_clipboard_request_id;
+            let read = cx.read_from_clipboard_async(ClipboardReadOptions::terminal_paste());
+            let cancellation = read.cancellation();
+            self.active_clipboard_read = Some(ActiveClipboardRead {
+                request_id,
+                cancellation,
+            });
+            let entity = cx.entity();
+            window
+                .spawn(cx, async move |cx| {
+                    let result = read.await;
+                    let _ = cx.update(|_, cx| {
+                        entity.update(cx, |view, _| {
+                            view.complete_clipboard_read(request_id, result)
+                        })
+                    });
+                })
+                .detach();
             return;
         }
 
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-            self.status = Some("clipboard has no text".to_owned());
-            eprintln!("TERMSTEAD_CLIPBOARD paste_action=NO_TEXT");
+        #[allow(unreachable_code)]
+        {
+            let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+                self.status = Some("clipboard has no text".to_owned());
+                eprintln!("TERMSTEAD_CLIPBOARD paste_action=NO_TEXT");
+                return;
+            };
+            eprintln!(
+                "TERMSTEAD_CLIPBOARD paste_action=PasteRequest bytes={}",
+                text.len()
+            );
+            self.worker.send(WorkerCommand::Paste(text));
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn complete_clipboard_read(
+        &mut self,
+        request_id: u64,
+        result: Result<gpui::ClipboardItem, ClipboardReadError>,
+    ) {
+        let active_request_id = self
+            .active_clipboard_read
+            .as_ref()
+            .map(|active| active.request_id);
+        if !clipboard_completion_is_current(active_request_id, request_id) {
             return;
-        };
-        eprintln!(
-            "TERMSTEAD_CLIPBOARD paste_action=PasteRequest bytes={}",
-            text.len()
-        );
-        self.worker.send(WorkerCommand::Paste(text));
+        }
+        self.active_clipboard_read = None;
+        match result {
+            Ok(item) => match item.text() {
+                Some(text) => {
+                    eprintln!(
+                        "TERMSTEAD_CLIPBOARD paste_action=PasteRequest request_id={request_id} bytes={}",
+                        text.len()
+                    );
+                    self.worker.send(WorkerCommand::Paste(text));
+                }
+                None => {
+                    self.status = Some("clipboard has no text".to_owned());
+                    eprintln!("TERMSTEAD_CLIPBOARD paste_action=NO_TEXT request_id={request_id}");
+                }
+            },
+            Err(error) => {
+                self.status = Some("clipboard paste unavailable".to_owned());
+                eprintln!(
+                    "TERMSTEAD_CLIPBOARD paste_action=FAILED request_id={request_id} error={error:?}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn clipboard_completion_is_current(active_request_id: Option<u64>, request_id: u64) -> bool {
+    active_request_id == Some(request_id)
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+impl Drop for TermsteadView {
+    fn drop(&mut self) {
+        if let Some(active) = self.active_clipboard_read.take() {
+            active.cancellation.cancel();
+        }
     }
 }
 
@@ -2020,8 +2097,48 @@ fn run_with_args(args: AppArgs) -> Result<(), String> {
                             // Let the window acquire focus and publish its clipboard
                             // source before running the bounded probe.
                             Timer::after(Duration::from_millis(150)).await;
-                            let _ = cx.update(|_, cx| {
-                                clipboard_entity.update(cx, |view, cx| view.clipboard_test(cx))
+                            let _ = cx.update(|window, cx| {
+                                clipboard_entity
+                                    .update(cx, |view, cx| view.clipboard_test(window, cx))
+                            });
+                        })
+                        .detach();
+                }
+                if let Some(count) = window_args.benchmark_clipboard_paste_count {
+                    let delay_ms = window_args.benchmark_clipboard_paste_after_ms.unwrap_or(0);
+                    let interval = Duration::from_millis(
+                        window_args.benchmark_clipboard_paste_interval_ms,
+                    );
+                    eprintln!(
+                        "TERMSTEAD_CLIPBOARD_TEST external_paste_repeat_scheduled count={count} delay_ms={delay_ms} interval_ms={}",
+                        interval.as_millis()
+                    );
+                    let clipboard_entity = entity.clone();
+                    window
+                        .spawn(cx, async move |cx| {
+                            Timer::after(Duration::from_millis(delay_ms)).await;
+                            for index in 0..count {
+                                let _ = cx.update(|window, cx| {
+                                    clipboard_entity
+                                        .update(cx, |view, cx| view.paste_clipboard(window, cx))
+                                });
+                                if index + 1 < count {
+                                    Timer::after(interval).await;
+                                }
+                            }
+                        })
+                        .detach();
+                } else if let Some(delay_ms) = window_args.benchmark_clipboard_paste_after_ms {
+                    eprintln!(
+                        "TERMSTEAD_CLIPBOARD_TEST external_paste_scheduled delay_ms={delay_ms}"
+                    );
+                    let clipboard_entity = entity.clone();
+                    window
+                        .spawn(cx, async move |cx| {
+                            Timer::after(Duration::from_millis(delay_ms)).await;
+                            let _ = cx.update(|window, cx| {
+                                clipboard_entity
+                                    .update(cx, |view, cx| view.paste_clipboard(window, cx))
                             });
                         })
                         .detach();
@@ -2284,5 +2401,18 @@ mod tests {
 
         handle.shutdown();
         assert!(joined.load(Ordering::Acquire));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[test]
+    fn stale_clipboard_completion_cannot_match_a_superseding_request() {
+        let mut active_request_id = Some(1);
+        assert!(clipboard_completion_is_current(active_request_id, 1));
+
+        active_request_id = Some(2);
+        assert!(clipboard_completion_is_current(active_request_id, 2));
+        assert!(!clipboard_completion_is_current(Some(2), 1));
+        active_request_id = None;
+        assert!(!clipboard_completion_is_current(active_request_id, 2));
     }
 }

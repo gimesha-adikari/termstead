@@ -45,6 +45,8 @@ use crate::{
     colors::{Colors, GlobalColors},
     current_platform, hash, init_app_menus,
 };
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+use crate::{ClipboardRead, ClipboardReadOptions};
 
 mod async_context;
 mod context;
@@ -1052,6 +1054,15 @@ impl App {
     /// Reads data from the platform clipboard.
     pub fn read_from_clipboard(&self) -> Option<ClipboardItem> {
         self.platform.read_from_clipboard()
+    }
+
+    /// Starts a bounded asynchronous read of standard clipboard text on Linux.
+    ///
+    /// The Wayland backend performs offer validation, `receive`, and connection flushing on its
+    /// event thread, then drains the transfer pipe on a background worker.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub fn read_from_clipboard_async(&self, options: ClipboardReadOptions) -> ClipboardRead {
+        self.platform.read_from_clipboard_async(options)
     }
 
     /// Writes credentials to the platform keychain.

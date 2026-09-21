@@ -900,6 +900,15 @@ impl LinuxClient for WaylandClient {
         self.0.borrow_mut().clipboard.read()
     }
 
+    fn read_from_clipboard_async(
+        &self,
+        options: crate::ClipboardReadOptions,
+    ) -> crate::ClipboardRead {
+        let mut state = self.0.borrow_mut();
+        let executor = state.common.background_executor.clone();
+        state.clipboard.read_async(executor, options)
+    }
+
     fn active_window(&self) -> Option<AnyWindowHandle> {
         self.0
             .borrow_mut()

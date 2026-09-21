@@ -446,6 +446,17 @@ impl TerminalRenderer {
             cell_height,
             baseline,
         };
+        if std::env::var_os("TERMSTEAD_RENDER_TRACE").is_some() {
+            eprintln!(
+                "TERMSTEAD_RENDER_METRICS font_id={} font_size={:.3} cell_width={:.3} cell_height={:.3} baseline={:.3} scale_factor={:.3}",
+                font_id.0,
+                f32::from(font_size),
+                f32::from(cell_width),
+                f32::from(cell_height),
+                f32::from(baseline),
+                window.scale_factor(),
+            );
+        }
         self.base_font = Some(base_font);
         self.metrics = Some(metrics);
         metrics
@@ -595,8 +606,7 @@ impl TerminalRenderer {
 }
 
 fn shape_run(source: TextRunSource, metrics: TextMetrics, window: &mut Window) -> PreparedTextRun {
-    let force_width = should_force_cell_width(&source.text, source.columns)
-        .then_some(px(f32::from(source.columns) * f32::from(metrics.cell_width)));
+    let force_width = forced_cell_width(&source.text, source.columns, metrics.cell_width);
     let run = TextRun {
         len: source.text.len(),
         font: source.font,
@@ -903,13 +913,19 @@ fn should_force_cell_width(text: &str, columns: u16) -> bool {
     text.chars().count() == usize::from(columns)
 }
 
+fn forced_cell_width(text: &str, columns: u16, cell_width: gpui::Pixels) -> Option<gpui::Pixels> {
+    // GPUI's `force_width` is the advance assigned to each glyph, not the
+    // total width of the shaped run.
+    should_force_cell_width(text, columns).then_some(cell_width)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        TextRunSource, can_group_text, rows_requiring_rebuild, should_force_cell_width,
-        terminal_font_features,
+        TextRunSource, can_group_text, forced_cell_width, rows_requiring_rebuild,
+        should_force_cell_width, terminal_font_features,
     };
-    use gpui::{Hsla, UnderlineStyle, font};
+    use gpui::{Hsla, UnderlineStyle, font, px};
 
     fn source(start_column: u16, contains_combining: bool, attrs: u16) -> TextRunSource {
         TextRunSource {
@@ -954,6 +970,13 @@ mod tests {
         assert!(should_force_cell_width("abc", 3));
         assert!(!should_force_cell_width("é", 1));
         assert!(!should_force_cell_width("界", 2));
+    }
+
+    #[test]
+    fn forced_width_is_one_cell_per_glyph_not_the_full_run_width() {
+        let cell_width = px(8.375);
+        assert_eq!(forced_cell_width("abc", 3, cell_width), Some(cell_width));
+        assert_eq!(forced_cell_width("界", 2, cell_width), None);
     }
 
     #[test]

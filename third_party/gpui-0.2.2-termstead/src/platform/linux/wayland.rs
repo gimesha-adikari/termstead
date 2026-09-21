@@ -1,5 +1,7 @@
 mod client;
 mod clipboard;
+#[cfg(feature = "clipboard-test-support")]
+pub use clipboard::clipboard_read_text_for_tests;
 mod cursor;
 mod display;
 mod serial;

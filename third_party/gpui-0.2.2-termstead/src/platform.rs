@@ -60,10 +60,13 @@ use std::ops;
 use std::time::{Duration, Instant};
 use std::{
     fmt::{self, Debug},
+    future::Future,
     ops::Range,
     path::{Path, PathBuf},
+    pin::Pin,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, atomic::{AtomicBool, Ordering}},
+    task::{Context, Poll},
 };
 use strum::EnumIter;
 use uuid::Uuid;
@@ -74,6 +77,8 @@ pub use keystroke::*;
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub(crate) use linux::*;
+#[cfg(feature = "clipboard-test-support")]
+pub use linux::clipboard_read_text_for_tests;
 #[cfg(target_os = "macos")]
 pub(crate) use mac::*;
 pub use semantic_version::SemanticVersion;
@@ -265,6 +270,8 @@ pub(crate) trait Platform: 'static {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     fn read_from_primary(&self) -> Option<ClipboardItem>;
     fn read_from_clipboard(&self) -> Option<ClipboardItem>;
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn read_from_clipboard_async(&self, options: ClipboardReadOptions) -> ClipboardRead;
 
     fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>>;
     fn read_credentials(&self, url: &str) -> Task<Result<Option<(String, Vec<u8>)>>>;
@@ -273,6 +280,113 @@ pub(crate) trait Platform: 'static {
     fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout>;
     fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper>;
     fn on_keyboard_layout_change(&self, callback: Box<dyn FnMut()>);
+}
+
+/// Limits for an asynchronous external clipboard text transfer.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ClipboardReadOptions {
+    /// Maximum number of bytes accepted before the transfer is rejected.
+    pub max_bytes: usize,
+    /// Maximum time the worker may wait for the clipboard owner to complete.
+    pub timeout: Duration,
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+impl ClipboardReadOptions {
+    /// Conservative limits for an interactive terminal paste.
+    pub const fn terminal_paste() -> Self {
+        Self {
+            max_bytes: 16 * 1024 * 1024,
+            timeout: Duration::from_secs(3),
+        }
+    }
+}
+
+/// A bounded asynchronous clipboard read outcome.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClipboardReadError {
+    /// No standard clipboard offer is currently available.
+    NoClipboard,
+    /// The offer does not provide a supported UTF-8 text MIME type.
+    UnsupportedMime,
+    /// The clipboard owner did not finish before the configured deadline.
+    TimedOut,
+    /// The caller cancelled this request.
+    Cancelled,
+    /// The clipboard payload exceeded the configured byte limit.
+    PayloadTooLarge,
+    /// The offered bytes were not valid UTF-8.
+    InvalidUtf8,
+    /// The platform could not start or drain the transfer.
+    TransferFailed,
+}
+
+/// A cancellation handle for an asynchronous clipboard read.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[derive(Clone, Debug)]
+pub struct ClipboardReadCancellation(Arc<AtomicBool>);
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+impl ClipboardReadCancellation {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    #[cfg(feature = "clipboard-test-support")]
+    /// Creates a cancellation handle for the supported clipboard-reader test target.
+    pub fn new_for_tests() -> Self {
+        Self::new()
+    }
+
+    /// Requests cancellation. The worker observes this within its bounded poll interval.
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+/// A platform clipboard transfer whose bytes are drained outside the UI event thread.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[must_use]
+pub struct ClipboardRead {
+    task: Task<Result<ClipboardItem, ClipboardReadError>>,
+    cancellation: ClipboardReadCancellation,
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+impl ClipboardRead {
+    pub(crate) fn new(
+        task: Task<Result<ClipboardItem, ClipboardReadError>>,
+        cancellation: ClipboardReadCancellation,
+    ) -> Self {
+        Self { task, cancellation }
+    }
+
+    pub(crate) fn ready(result: Result<ClipboardItem, ClipboardReadError>) -> Self {
+        Self::new(
+            Task::ready(result),
+            ClipboardReadCancellation::new(),
+        )
+    }
+
+    /// Returns a handle that can stop the worker without touching platform objects.
+    pub fn cancellation(&self) -> ClipboardReadCancellation {
+        self.cancellation.clone()
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+impl Future for ClipboardRead {
+    type Output = Result<ClipboardItem, ClipboardReadError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.task).poll(cx)
+    }
 }
 
 /// A handle to a platform's display, e.g. a monitor or laptop screen.
