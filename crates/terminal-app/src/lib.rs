@@ -2406,8 +2406,13 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     #[test]
     fn stale_clipboard_completion_cannot_match_a_superseding_request() {
-        assert!(clipboard_completion_is_current(Some(2), 2));
+        let mut active_request_id = Some(1);
+        assert!(clipboard_completion_is_current(active_request_id, 1));
+
+        active_request_id = Some(2);
+        assert!(clipboard_completion_is_current(active_request_id, 2));
         assert!(!clipboard_completion_is_current(Some(2), 1));
-        assert!(!clipboard_completion_is_current(None, 1));
+        active_request_id = None;
+        assert!(!clipboard_completion_is_current(active_request_id, 2));
     }
 }

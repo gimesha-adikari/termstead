@@ -2,6 +2,7 @@ use std::{
     fs::File,
     io::{ErrorKind, Read, Write},
     os::fd::{AsRawFd, BorrowedFd, OwnedFd},
+    sync::atomic::{AtomicBool, Ordering},
     time::Instant,
 };
 
@@ -155,7 +156,7 @@ impl<T: ReceiveData> DataOffer<T> {
         let cancellation = ClipboardReadCancellation::new();
         let worker_cancellation = cancellation.clone();
         let task = background_executor.spawn(async move {
-            let bytes = read_pipe_bounded(read_fd, options, &worker_cancellation)?;
+            let bytes = read_pipe_bounded(read_fd, options, &worker_cancellation, None)?;
             text_item_from_bytes(bytes)
         });
         ClipboardRead::new(task, cancellation)
@@ -333,8 +334,14 @@ pub fn clipboard_read_text_for_tests(
     read_fd: OwnedFd,
     options: ClipboardReadOptions,
     cancellation: &ClipboardReadCancellation,
+    poll_entered: Option<&AtomicBool>,
 ) -> Result<String, ClipboardReadError> {
-    let bytes = read_pipe_bounded(FileDescriptor::new(read_fd), options, cancellation)?;
+    let bytes = read_pipe_bounded(
+        FileDescriptor::new(read_fd),
+        options,
+        cancellation,
+        poll_entered,
+    )?;
     text_item_from_bytes(bytes)?.text().ok_or(ClipboardReadError::TransferFailed)
 }
 
@@ -342,6 +349,7 @@ fn read_pipe_bounded(
     mut fd: FileDescriptor,
     options: ClipboardReadOptions,
     cancellation: &ClipboardReadCancellation,
+    poll_entered: Option<&AtomicBool>,
 ) -> Result<Vec<u8>, ClipboardReadError> {
     fd.set_non_blocking(true)
         .map_err(|_| ClipboardReadError::TransferFailed)?;
@@ -372,6 +380,9 @@ fn read_pipe_bounded(
             events: libc::POLLIN,
             revents: 0,
         };
+        if let Some(poll_entered) = poll_entered {
+            poll_entered.store(true, Ordering::Release);
+        }
         let ready = unsafe { libc::poll(&mut poll_fd, 1, remaining_ms) };
         if ready == 0 {
             continue;
@@ -425,6 +436,7 @@ mod tests {
                     timeout: Duration::from_secs(3),
                 },
                 &ClipboardReadCancellation::new(),
+                None,
             )
         });
         let writer = thread::spawn(move || {
@@ -477,6 +489,7 @@ mod tests {
                     timeout: std::time::Duration::from_secs(1),
                 },
                 &cancellation,
+                None,
             )
             .expect("read exact-cap payload"),
             b"1234"
@@ -497,6 +510,7 @@ mod tests {
                     timeout: std::time::Duration::from_secs(1),
                 },
                 &ClipboardReadCancellation::new(),
+                None,
             ),
             Err(ClipboardReadError::PayloadTooLarge)
         );
@@ -514,6 +528,7 @@ mod tests {
                     timeout: std::time::Duration::from_millis(20),
                 },
                 &ClipboardReadCancellation::new(),
+                None,
             ),
             Err(ClipboardReadError::TimedOut)
         );
@@ -531,6 +546,7 @@ mod tests {
                     timeout: std::time::Duration::from_secs(1),
                 },
                 &cancellation,
+                None,
             ),
             Err(ClipboardReadError::Cancelled)
         );
@@ -554,6 +570,7 @@ mod tests {
                     timeout: Duration::from_secs(3),
                 },
                 &reader_cancellation,
+                None,
             )
         });
 
@@ -590,6 +607,7 @@ mod tests {
                     timeout: Duration::from_secs(3),
                 },
                 &ClipboardReadCancellation::new(),
+                None,
             )
         });
 
@@ -619,6 +637,7 @@ mod tests {
                     timeout: Duration::from_secs(3),
                 },
                 &reader_cancellation,
+                None,
             )
         });
 
