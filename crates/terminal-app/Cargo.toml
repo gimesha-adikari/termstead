@@ -23,6 +23,7 @@ termstead-terminal-render = {
     path = "../terminal-render",
     default-features = false,
 }
+uuid.workspace = true
 
 [lib]
 name = "termstead_terminal_app"
