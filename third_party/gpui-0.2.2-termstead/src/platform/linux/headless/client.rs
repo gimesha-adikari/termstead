@@ -121,6 +121,13 @@ impl LinuxClient for HeadlessClient {
         None
     }
 
+    fn read_from_clipboard_async(
+        &self,
+        _options: crate::ClipboardReadOptions,
+    ) -> crate::ClipboardRead {
+        crate::ClipboardRead::ready(Err(crate::ClipboardReadError::NoClipboard))
+    }
+
     fn run(&self) {
         let mut event_loop = self
             .0

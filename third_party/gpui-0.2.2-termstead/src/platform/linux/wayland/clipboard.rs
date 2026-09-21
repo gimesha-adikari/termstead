@@ -1,17 +1,19 @@
 use std::{
     fs::File,
-    io::{ErrorKind, Write},
+    io::{ErrorKind, Read, Write},
     os::fd::{AsRawFd, BorrowedFd, OwnedFd},
+    time::Instant,
 };
 
 use calloop::{LoopHandle, PostAction};
-use filedescriptor::Pipe;
+use filedescriptor::{FileDescriptor, Pipe};
 use strum::IntoEnumIterator;
 use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
 
 use crate::{
-    ClipboardEntry, ClipboardItem, Image, ImageFormat, WaylandClientStatePtr, hash,
+    BackgroundExecutor, ClipboardEntry, ClipboardItem, ClipboardRead, ClipboardReadCancellation,
+    ClipboardReadError, ClipboardReadOptions, Image, ImageFormat, WaylandClientStatePtr, hash,
     platform::linux::platform::read_fd,
 };
 
@@ -20,8 +22,16 @@ pub(crate) const TEXT_MIME_TYPES: [&str; 3] =
     ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
 pub(crate) const FILE_LIST_MIME_TYPE: &str = "text/uri-list";
 
-/// Text mime types that we'll accept from other programs.
-pub(crate) const ALLOWED_TEXT_MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "UTF8_STRING"];
+/// Text MIME types accepted from other programs, in deterministic preference order.
+pub(crate) const ALLOWED_TEXT_MIME_TYPES: [&str; 3] =
+    ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
+
+fn select_text_mime(mime_types: &[String]) -> Option<&str> {
+    ALLOWED_TEXT_MIME_TYPES
+        .iter()
+        .copied()
+        .find(|allowed| mime_types.iter().any(|offered| offered == allowed))
+}
 
 pub(crate) struct Clipboard {
     connection: Connection,
@@ -98,11 +108,7 @@ impl<T: ReceiveData> DataOffer<T> {
     }
 
     fn read_text(&self, connection: &Connection) -> Option<ClipboardItem> {
-        let mime_type = self.mime_types.iter().find(|&mime_type| {
-            ALLOWED_TEXT_MIME_TYPES
-                .iter()
-                .any(|&allowed| allowed == mime_type)
-        })?;
+        let mime_type = select_text_mime(&self.mime_types)?;
         let bytes = self.read_bytes(connection, mime_type)?;
         let text_content = match String::from_utf8(bytes) {
             Ok(content) => content,
@@ -117,6 +123,42 @@ impl<T: ReceiveData> DataOffer<T> {
         // lines, and that is super annoying.
         let result = text_content.replace("\r\n", "\n");
         Some(ClipboardItem::new_string(result))
+    }
+
+    fn read_text_async(
+        &self,
+        connection: &Connection,
+        background_executor: BackgroundExecutor,
+        options: ClipboardReadOptions,
+    ) -> ClipboardRead {
+        let Some(mime_type) = select_text_mime(&self.mime_types) else {
+            return ClipboardRead::ready(Err(ClipboardReadError::UnsupportedMime));
+        };
+        let pipe = match Pipe::new() {
+            Ok(pipe) => pipe,
+            Err(error) => {
+                log::warn!("failed to create clipboard transfer pipe: {error:?}");
+                return ClipboardRead::ready(Err(ClipboardReadError::TransferFailed));
+            }
+        };
+        self.inner.receive_data(mime_type.to_owned(), unsafe {
+            BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
+        });
+        let read_fd = pipe.read;
+        drop(pipe.write);
+
+        if let Err(error) = connection.flush() {
+            log::warn!("failed to flush Wayland clipboard receive request: {error:?}");
+            return ClipboardRead::ready(Err(ClipboardReadError::TransferFailed));
+        }
+
+        let cancellation = ClipboardReadCancellation::new();
+        let worker_cancellation = cancellation.clone();
+        let task = background_executor.spawn(async move {
+            let bytes = read_pipe_bounded(read_fd, options, &worker_cancellation)?;
+            text_item_from_bytes(bytes)
+        });
+        ClipboardRead::new(task, cancellation)
     }
 
     fn read_image(&self, connection: &Connection) -> Option<ClipboardItem> {
@@ -213,6 +255,24 @@ impl Clipboard {
         Some(item)
     }
 
+    pub fn read_async(
+        &mut self,
+        background_executor: BackgroundExecutor,
+        options: ClipboardReadOptions,
+    ) -> ClipboardRead {
+        let Some(offer) = self.current_offer.as_ref() else {
+            return ClipboardRead::ready(Err(ClipboardReadError::NoClipboard));
+        };
+        if offer.has_mime_type(&self.self_mime) {
+            return ClipboardRead::ready(
+                self.contents
+                    .clone()
+                    .ok_or(ClipboardReadError::NoClipboard),
+            );
+        }
+        offer.read_text_async(&self.connection, background_executor, options)
+    }
+
     pub fn read_primary(&mut self) -> Option<ClipboardItem> {
         let offer = self.current_primary_offer.as_ref()?;
         if let Some(cached) = self.cached_primary_read.clone() {
@@ -258,5 +318,339 @@ impl Clipboard {
                 },
             )
             .unwrap();
+    }
+}
+
+fn text_item_from_bytes(bytes: Vec<u8>) -> Result<ClipboardItem, ClipboardReadError> {
+    let text = String::from_utf8(bytes).map_err(|_| ClipboardReadError::InvalidUtf8)?;
+    Ok(ClipboardItem::new_string(text.replace("\r\n", "\n")))
+}
+
+fn read_pipe_bounded(
+    mut fd: FileDescriptor,
+    options: ClipboardReadOptions,
+    cancellation: &ClipboardReadCancellation,
+) -> Result<Vec<u8>, ClipboardReadError> {
+    fd.set_non_blocking(true)
+        .map_err(|_| ClipboardReadError::TransferFailed)?;
+    let mut file = fd
+        .as_file()
+        .map_err(|_| ClipboardReadError::TransferFailed)?;
+    let raw_fd = file.as_raw_fd();
+    drop(fd);
+
+    let deadline = Instant::now() + options.timeout;
+    let mut bytes = Vec::new();
+    let mut chunk = [0_u8; 8192];
+    loop {
+        if cancellation.is_cancelled() {
+            return Err(ClipboardReadError::Cancelled);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(ClipboardReadError::TimedOut);
+        }
+        let remaining_ms = deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .min(100)
+            .max(1) as i32;
+        let mut poll_fd = libc::pollfd {
+            fd: raw_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut poll_fd, 1, remaining_ms) };
+        if ready == 0 {
+            continue;
+        }
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(ClipboardReadError::TransferFailed);
+        }
+
+        loop {
+            match file.read(&mut chunk) {
+                Ok(0) => return Ok(bytes),
+                Ok(read) => {
+                    if bytes.len().saturating_add(read) > options.max_bytes {
+                        return Err(ClipboardReadError::PayloadTooLarge);
+                    }
+                    bytes.extend_from_slice(&chunk[..read]);
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return Err(ClipboardReadError::TransferFailed),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    fn fd_count() -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .expect("inspect test-process descriptors")
+            .count()
+    }
+
+    fn read_pipe_with_writer(payload: Vec<u8>, max_bytes: usize) -> Result<Vec<u8>, ClipboardReadError> {
+        let pipe = Pipe::new().expect("create transfer pipe");
+        let read_fd = pipe.read;
+        let write_fd = pipe.write;
+        let reader = thread::spawn(move || {
+            read_pipe_bounded(
+                read_fd,
+                ClipboardReadOptions {
+                    max_bytes,
+                    timeout: Duration::from_secs(3),
+                },
+                &ClipboardReadCancellation::new(),
+            )
+        });
+        let writer = thread::spawn(move || {
+            let mut file = write_fd.as_file().expect("duplicate transfer writer");
+            let _ = file.write_all(&payload);
+            drop(file);
+            drop(write_fd);
+        });
+        let result = reader.join().expect("reader worker panicked");
+        writer.join().expect("writer panicked");
+        result
+    }
+
+    #[test]
+    fn text_mime_selection_is_deterministic_and_prefers_utf8() {
+        let offered = vec![
+            "image/png".to_owned(),
+            "text/plain".to_owned(),
+            "UTF8_STRING".to_owned(),
+            "text/plain;charset=utf-8".to_owned(),
+        ];
+
+        assert_eq!(
+            select_text_mime(&offered),
+            Some("text/plain;charset=utf-8")
+        );
+    }
+
+    #[test]
+    fn text_mime_selection_rejects_non_text_offers() {
+        assert_eq!(
+            select_text_mime(&["image/png".to_owned(), "application/octet-stream".to_owned()]),
+            None
+        );
+    }
+
+    #[test]
+    fn bounded_pipe_reader_accepts_exact_cap_and_rejects_larger_payload() {
+        let exact = Pipe::new().expect("create exact-cap pipe");
+        let mut exact_writer = exact.write.as_file().expect("duplicate exact-cap writer");
+        exact_writer.write_all(b"1234").expect("write exact-cap payload");
+        drop(exact_writer);
+        drop(exact.write);
+        let cancellation = ClipboardReadCancellation::new();
+        assert_eq!(
+            read_pipe_bounded(
+                exact.read,
+                ClipboardReadOptions {
+                    max_bytes: 4,
+                    timeout: std::time::Duration::from_secs(1),
+                },
+                &cancellation,
+            )
+            .expect("read exact-cap payload"),
+            b"1234"
+        );
+
+        let oversized = Pipe::new().expect("create oversized pipe");
+        let mut oversized_writer = oversized.write.as_file().expect("duplicate oversized writer");
+        oversized_writer
+            .write_all(b"12345")
+            .expect("write oversized payload");
+        drop(oversized_writer);
+        drop(oversized.write);
+        assert_eq!(
+            read_pipe_bounded(
+                oversized.read,
+                ClipboardReadOptions {
+                    max_bytes: 4,
+                    timeout: std::time::Duration::from_secs(1),
+                },
+                &ClipboardReadCancellation::new(),
+            ),
+            Err(ClipboardReadError::PayloadTooLarge)
+        );
+    }
+
+    #[test]
+    fn bounded_pipe_reader_times_out_and_honors_cancellation() {
+        let stalled = Pipe::new().expect("create stalled pipe");
+        let stalled_writer = stalled.write;
+        assert_eq!(
+            read_pipe_bounded(
+                stalled.read,
+                ClipboardReadOptions {
+                    max_bytes: 4,
+                    timeout: std::time::Duration::from_millis(20),
+                },
+                &ClipboardReadCancellation::new(),
+            ),
+            Err(ClipboardReadError::TimedOut)
+        );
+        drop(stalled_writer);
+
+        let cancelled = Pipe::new().expect("create cancelled pipe");
+        let cancelled_writer = cancelled.write;
+        let cancellation = ClipboardReadCancellation::new();
+        cancellation.cancel();
+        assert_eq!(
+            read_pipe_bounded(
+                cancelled.read,
+                ClipboardReadOptions {
+                    max_bytes: 4,
+                    timeout: std::time::Duration::from_secs(1),
+                },
+                &cancellation,
+            ),
+            Err(ClipboardReadError::Cancelled)
+        );
+        drop(cancelled_writer);
+    }
+
+    #[test]
+    fn delayed_owner_preserves_bytes_and_reader_exits_after_owner_writes() {
+        let baseline_fds = fd_count();
+        let pipe = Pipe::new().expect("create delayed-owner pipe");
+        let read_fd = pipe.read;
+        let write_fd = pipe.write;
+        let cancellation = ClipboardReadCancellation::new();
+        let reader_cancellation = cancellation.clone();
+        let started = Instant::now();
+        let reader = thread::spawn(move || {
+            read_pipe_bounded(
+                read_fd,
+                ClipboardReadOptions {
+                    max_bytes: 1024,
+                    timeout: Duration::from_secs(3),
+                },
+                &reader_cancellation,
+            )
+        });
+
+        thread::sleep(Duration::from_secs(1));
+        let text = "slow owner: café\n";
+        let mut writer = write_fd.as_file().expect("duplicate delayed-owner writer");
+        writer
+            .write_all(text.as_bytes())
+            .expect("write delayed-owner payload");
+        drop(writer);
+        drop(write_fd);
+
+        let result = reader.join().expect("delayed reader worker panicked");
+        let elapsed = started.elapsed();
+        assert_eq!(result, Ok(text.as_bytes().to_vec()));
+        assert!(elapsed >= Duration::from_millis(900), "elapsed={elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "elapsed={elapsed:?}");
+        assert_eq!(fd_count(), baseline_fds, "delayed transfer leaked a descriptor");
+        println!("slow_owner_elapsed_ms={:.3}", elapsed.as_secs_f64() * 1000.0);
+    }
+
+    #[test]
+    fn never_writing_owner_times_out_and_worker_closes_read_fd() {
+        let baseline_fds = fd_count();
+        let pipe = Pipe::new().expect("create never-writing pipe");
+        let read_fd = pipe.read;
+        let write_fd = pipe.write;
+        let started = Instant::now();
+        let reader = thread::spawn(move || {
+            read_pipe_bounded(
+                read_fd,
+                ClipboardReadOptions {
+                    max_bytes: 1024,
+                    timeout: Duration::from_secs(3),
+                },
+                &ClipboardReadCancellation::new(),
+            )
+        });
+
+        let result = reader.join().expect("timeout reader worker panicked");
+        let elapsed = started.elapsed();
+        drop(write_fd);
+        assert_eq!(result, Err(ClipboardReadError::TimedOut));
+        assert!(elapsed >= Duration::from_millis(2900), "elapsed={elapsed:?}");
+        assert!(elapsed < Duration::from_secs(4), "elapsed={elapsed:?}");
+        assert_eq!(fd_count(), baseline_fds, "timeout transfer leaked a descriptor");
+        println!("never_write_timeout_ms={:.3}", elapsed.as_secs_f64() * 1000.0);
+    }
+
+    #[test]
+    fn cancellation_exits_before_deadline_and_closes_read_fd() {
+        let baseline_fds = fd_count();
+        let pipe = Pipe::new().expect("create cancellation pipe");
+        let read_fd = pipe.read;
+        let write_fd = pipe.write;
+        let cancellation = ClipboardReadCancellation::new();
+        let reader_cancellation = cancellation.clone();
+        let reader = thread::spawn(move || {
+            read_pipe_bounded(
+                read_fd,
+                ClipboardReadOptions {
+                    max_bytes: 1024,
+                    timeout: Duration::from_secs(3),
+                },
+                &reader_cancellation,
+            )
+        });
+
+        thread::sleep(Duration::from_millis(100));
+        let cancelled_at = Instant::now();
+        cancellation.cancel();
+        let result = reader.join().expect("cancelled reader worker panicked");
+        let elapsed = cancelled_at.elapsed();
+        drop(write_fd);
+        assert_eq!(result, Err(ClipboardReadError::Cancelled));
+        assert!(elapsed < Duration::from_millis(500), "elapsed={elapsed:?}");
+        assert_eq!(fd_count(), baseline_fds, "cancelled transfer leaked a descriptor");
+        println!("cancellation_latency_ms={:.3}", elapsed.as_secs_f64() * 1000.0);
+    }
+
+    #[test]
+    fn terminal_paste_limits_are_sixteen_mib_and_three_seconds() {
+        let options = ClipboardReadOptions::terminal_paste();
+        assert_eq!(options.max_bytes, 16 * 1024 * 1024);
+        assert_eq!(options.timeout, Duration::from_secs(3));
+    }
+
+    #[test]
+    fn payload_boundary_accepts_below_and_at_cap_but_not_above() {
+        let cap = ClipboardReadOptions::terminal_paste().max_bytes;
+        let under = vec![b'u'; cap - 1];
+        let exact = vec![b'e'; cap];
+        let over = vec![b'o'; cap + 1];
+
+        assert_eq!(read_pipe_with_writer(under.clone(), cap), Ok(under));
+        assert_eq!(read_pipe_with_writer(exact.clone(), cap), Ok(exact));
+        assert_eq!(
+            read_pipe_with_writer(over, cap),
+            Err(ClipboardReadError::PayloadTooLarge)
+        );
+    }
+
+    #[test]
+    fn invalid_utf8_is_an_explicit_error_and_text_normalization_is_lossless() {
+        assert_eq!(
+            text_item_from_bytes(vec![0xff, 0xfe]),
+            Err(ClipboardReadError::InvalidUtf8)
+        );
+        let item = text_item_from_bytes(b"a\r\nb".to_vec()).expect("valid UTF-8 text");
+        assert_eq!(item.text().as_deref(), Some("a\nb"));
     }
 }

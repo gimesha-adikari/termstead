@@ -1592,6 +1592,16 @@ impl LinuxClient for X11Client {
             .log_with_level(log::Level::Debug)
     }
 
+    fn read_from_clipboard_async(
+        &self,
+        _options: crate::ClipboardReadOptions,
+    ) -> crate::ClipboardRead {
+        crate::ClipboardRead::ready(
+            LinuxClient::read_from_clipboard(self)
+                .ok_or(crate::ClipboardReadError::NoClipboard),
+        )
+    }
+
     fn run(&self) {
         let Some(mut event_loop) = self
             .0
