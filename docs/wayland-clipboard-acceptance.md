@@ -48,7 +48,7 @@ renderer test are retained as the after evidence.
 | --- | --- |
 | Workspace tests | 119 passed, 0 failed, 0 ignored in serial and default runs |
 | Clippy | `cargo clippy --workspace --all-targets --all-features -- -D warnings` passed |
-| Production clipboard-reader tests | PASS: 8 tests through the supported workspace target; immediate, 750.281 ms delayed owner, 3.000974 s never-write timeout, 101 µs cancellation, 16 MiB - 1/exact/+1, invalid UTF-8, EOF, and near-deadline race |
+| Production clipboard-reader tests | PASS: 8 tests through the supported workspace target; immediate, 750.190 ms delayed owner, 3.000847 s never-write timeout, 89.987 ms cancellation after poll-entry, 16 MiB - 1/exact/+1, invalid UTF-8, EOF, and near-deadline race |
 | Live external Wayland text | PASS: `wl-copy` to Termstead to `PasteRequest`, 51 bytes |
 | Live owner timeout | PASS: stopped owner produced `TimedOut` at the 3 second deadline |
 | Shutdown during blocked read | PASS: stopped-owner app exited in 1.48 seconds before the deadline |
@@ -78,6 +78,18 @@ The 16 MiB + 1 case returns `PayloadTooLarge` after the complete attempted
 payload is written; it is not truncated into a successful text result. The
 empty owner-exit case records current pipe semantics: EOF is a valid empty text
 transfer, while invalid bytes are rejected explicitly as `InvalidUtf8`.
+
+The cancellation test waits for a feature-gated probe immediately before the
+reader's `libc::poll` call, then cancels while the write end remains open.
+Independent `strace` evidence captured `poll([{fd=5, events=POLLIN}], 1,
+100) = 0 (Timeout)` and measured 90.633 ms cancellation latency. The correct
+worst-case bound is therefore the configured 100 ms poll interval, not the
+earlier microsecond result from cancelling before the worker entered its wait.
+
+The review rerun of `wl-copy` from the noninteractive validation shell was
+`ENVIRONMENT-LIMITED`: that owner did not publish a usable selection serial.
+The existing visible-session live Wayland evidence remains PASS, and no
+runtime clipboard code changed in this review.
 
 WAYLAND CLIPBOARD HOLD ITEM: CLOSED
 

@@ -74,7 +74,10 @@ Termstead workspace target. It exposes the existing Wayland pipe reader and
 its cancellation constructor to `terminal-app/tests/clipboard_reader.rs`; it
 does not add a runtime dependency or enable the historical GPUI dev/test
 graph. The test target supplies Unix pipes and executes the same reader and
-UTF-8 conversion used by the live Wayland path.
+UTF-8 conversion used by the live Wayland path. Its cancellation test may
+also enable a test-only probe immediately before `poll` so that cancellation
+is proven while the worker is in its blocking wait; normal production calls
+pass no probe and have unchanged behavior.
 
 The frame-loop files are the pre-existing backport surface:
 `src/app/async_context.rs`, `src/platform/linux/wayland/window.rs`, and
