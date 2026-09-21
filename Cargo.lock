@@ -7898,6 +7898,7 @@ dependencies = [
  "terminal-core",
  "terminal-ipc",
  "terminal-render",
+ "uuid",
 ]
 
 [[package]]

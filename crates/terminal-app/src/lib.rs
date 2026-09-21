@@ -39,10 +39,13 @@ use termstead_terminal_render::{
     key_input_from_sample,
 };
 
+mod shell;
+
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
 mod vulkan_policy;
+use shell::WindowShell;
 use vulkan_policy::{ExistingVulkanEnvironment, PolicyResolution};
 
 const UI_ACTIVE_PUMP_INTERVAL: Duration = Duration::from_millis(33);
@@ -2044,8 +2047,8 @@ fn run_with_args(args: AppArgs) -> Result<(), String> {
             },
             move |window, cx| {
                 window.set_app_id("com.termstead.Termstead");
-                let entity = cx.new(|cx| {
-                    TermsteadView::new(
+                let shell_entity = cx.new(|cx| {
+                    WindowShell::new(
                         window_snapshot,
                         window_worker,
                         &window_args,
@@ -2054,8 +2057,8 @@ fn run_with_args(args: AppArgs) -> Result<(), String> {
                         window,
                         cx,
                     )
-                    .expect("validated initial terminal snapshot")
                 });
+                let terminal_entity = shell_entity.read(cx).terminal_entity();
                 if let Some(measure_after) = measurement_after {
                     let measurement_counters = measurement_counters.clone();
                     window
@@ -2091,7 +2094,7 @@ fn run_with_args(args: AppArgs) -> Result<(), String> {
                 }
                 if window_args.clipboard_test {
                     eprintln!("TERMSTEAD_CLIPBOARD_TEST scheduled");
-                    let clipboard_entity = entity.clone();
+                    let clipboard_entity = terminal_entity.clone();
                     window
                         .spawn(cx, async move |cx| {
                             // Let the window acquire focus and publish its clipboard
@@ -2113,7 +2116,7 @@ fn run_with_args(args: AppArgs) -> Result<(), String> {
                         "TERMSTEAD_CLIPBOARD_TEST external_paste_repeat_scheduled count={count} delay_ms={delay_ms} interval_ms={}",
                         interval.as_millis()
                     );
-                    let clipboard_entity = entity.clone();
+                    let clipboard_entity = terminal_entity.clone();
                     window
                         .spawn(cx, async move |cx| {
                             Timer::after(Duration::from_millis(delay_ms)).await;
@@ -2132,7 +2135,7 @@ fn run_with_args(args: AppArgs) -> Result<(), String> {
                     eprintln!(
                         "TERMSTEAD_CLIPBOARD_TEST external_paste_scheduled delay_ms={delay_ms}"
                     );
-                    let clipboard_entity = entity.clone();
+                    let clipboard_entity = terminal_entity.clone();
                     window
                         .spawn(cx, async move |cx| {
                             Timer::after(Duration::from_millis(delay_ms)).await;
@@ -2143,7 +2146,7 @@ fn run_with_args(args: AppArgs) -> Result<(), String> {
                         })
                         .detach();
                 }
-                let pump_entity = entity.clone();
+                let pump_entity = terminal_entity.clone();
                 window
                     .spawn(cx, async move |cx| {
                         let mut pump_interval = UI_ACTIVE_PUMP_INTERVAL;
@@ -2166,7 +2169,7 @@ fn run_with_args(args: AppArgs) -> Result<(), String> {
                         })
                         .detach();
                 }
-                entity
+                shell_entity
             },
         )
         .expect("open Termstead window");
