@@ -27,10 +27,13 @@ Compared with the pristine registry package, the semantic source differences
 are limited to these files:
 
 ```text
+Cargo.toml
 src/app/async_context.rs
 src/app.rs
 src/platform/linux/headless/client.rs
+src/platform/linux.rs
 src/platform/linux/platform.rs
+src/platform/linux/wayland.rs
 src/platform.rs
 src/platform/linux/wayland/client.rs
 src/platform/linux/wayland/clipboard.rs
@@ -66,11 +69,19 @@ The patch does not modify the renderer, Vulkan loader, frame policy beyond the
 existing backport, or input policy. The platform/mac shader is byte-for-byte
 identical to the registry source.
 
+The `clipboard-test-support` feature is test-only plumbing for the supported
+Termstead workspace target. It exposes the existing Wayland pipe reader and
+its cancellation constructor to `terminal-app/tests/clipboard_reader.rs`; it
+does not add a runtime dependency or enable the historical GPUI dev/test
+graph. The test target supplies Unix pipes and executes the same reader and
+UTF-8 conversion used by the live Wayland path.
+
 The frame-loop files are the pre-existing backport surface:
 `src/app/async_context.rs`, `src/platform/linux/wayland/window.rs`, and
 `src/window.rs` (with the shared `src/app.rs`/`src/platform.rs` plumbing).
 The incremental clipboard surface on this branch is the Linux platform
 clipboard API and its adapters: `src/platform.rs`,
+`src/platform/linux.rs`, `src/platform/linux/wayland.rs`,
 `src/platform/linux/platform.rs`, `src/platform/linux/headless/client.rs`,
 `src/platform/linux/wayland/client.rs`,
 `src/platform/linux/wayland/clipboard.rs`,

@@ -53,6 +53,7 @@ macos-blade = [
 ]
 runtime_shaders = []
 screen-capture = ["scap"]
+clipboard-test-support = ["wayland"]
 test-support = [
     "leak-detection",
     "collections/test-support",

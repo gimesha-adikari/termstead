@@ -19,6 +19,11 @@ The GUI sends text through the existing daemon `PasteRequest` path. It does not
 insert bracketed-paste escape sequences; bracketed-paste policy remains
 daemon-authoritative.
 
+The supported workspace test target enables GPUI's `clipboard-test-support`
+feature and calls the same `read_pipe_bounded` and `text_item_from_bytes`
+functions used by the Wayland background task. It supplies only Unix test
+pipes; it does not build the standalone historical GPUI dev/test graph.
+
 ## Real-window rendering correction
 
 The reported scattered-glyph regression reproduced in the pre-existing
@@ -43,7 +48,7 @@ renderer test are retained as the after evidence.
 | --- | --- |
 | Workspace tests | 119 passed, 0 failed, 0 ignored in serial and default runs |
 | Clippy | `cargo clippy --workspace --all-targets --all-features -- -D warnings` passed |
-| Slow/never-writing/cancellation pipe tests | `NOT TESTED — STANDALONE HISTORICAL DEV GRAPH`; source typechecked, live owner tests below passed |
+| Production clipboard-reader tests | PASS: 8 tests through the supported workspace target; immediate, 750.281 ms delayed owner, 3.000974 s never-write timeout, 101 µs cancellation, 16 MiB - 1/exact/+1, invalid UTF-8, EOF, and near-deadline race |
 | Live external Wayland text | PASS: `wl-copy` to Termstead to `PasteRequest`, 51 bytes |
 | Live owner timeout | PASS: stopped owner produced `TimedOut` at the 3 second deadline |
 | Shutdown during blocked read | PASS: stopped-owner app exited in 1.48 seconds before the deadline |
@@ -55,11 +60,26 @@ renderer test are retained as the after evidence.
 | Idle resource runs | PASS: five filtered runs, combined RSS 42,796–43,040 KiB; combined CPU 0.033–0.100% |
 | Startup runs | PASS: five filtered warm starts, process-to-first-state median 81.636 ms, p95 88.691 ms |
 
-The exact standalone GPUI clipboard test binary was not runnable because the
-historical dev/test graph links `-lxkbcommon-x11`, while this environment has
-the runtime library but not its development linker symlink. No linker hack or
-runtime dependency was added. The production path was still compiled through
-the workspace and exercised by the live Wayland tests.
+The standalone GPUI clipboard test binary remains `NOT TESTED — STANDALONE
+HISTORICAL DEV GRAPH` because its historical dev/test graph links
+`-lxkbcommon-x11`, while this environment has the runtime library but not its
+development linker symlink. No linker hack or runtime dependency was added.
+The supported production-reader target closes the acceptance gap: every reader
+case executes the exact production implementation, and timeout/cancellation
+assert `fcntl(F_GETFD) == EBADF` after the worker joins. The supported test
+command is:
+
+```text
+cargo test -p terminal-app --test clipboard_reader \
+  --features "wayland clipboard-test-support" -- --nocapture --test-threads=1
+```
+
+The 16 MiB + 1 case returns `PayloadTooLarge` after the complete attempted
+payload is written; it is not truncated into a successful text result. The
+empty owner-exit case records current pipe semantics: EOF is a valid empty text
+transfer, while invalid bytes are rejected explicitly as `InvalidUtf8`.
+
+WAYLAND CLIPBOARD HOLD ITEM: CLOSED
 
 Peer coverage is intentionally bounded: GTK/editor, browser, and
 Termstead-to-external-app clipboard paths are `NOT TESTED`; primary selection is

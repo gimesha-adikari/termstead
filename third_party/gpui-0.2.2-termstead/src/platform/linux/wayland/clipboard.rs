@@ -326,6 +326,18 @@ fn text_item_from_bytes(bytes: Vec<u8>) -> Result<ClipboardItem, ClipboardReadEr
     Ok(ClipboardItem::new_string(text.replace("\r\n", "\n")))
 }
 
+#[cfg(feature = "clipboard-test-support")]
+/// Runs the production Wayland clipboard pipe reader and text validation without
+/// requiring a live Wayland offer.
+pub fn clipboard_read_text_for_tests(
+    read_fd: OwnedFd,
+    options: ClipboardReadOptions,
+    cancellation: &ClipboardReadCancellation,
+) -> Result<String, ClipboardReadError> {
+    let bytes = read_pipe_bounded(FileDescriptor::new(read_fd), options, cancellation)?;
+    text_item_from_bytes(bytes)?.text().ok_or(ClipboardReadError::TransferFailed)
+}
+
 fn read_pipe_bounded(
     mut fd: FileDescriptor,
     options: ClipboardReadOptions,

@@ -77,6 +77,8 @@ pub use keystroke::*;
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub(crate) use linux::*;
+#[cfg(feature = "clipboard-test-support")]
+pub use linux::clipboard_read_text_for_tests;
 #[cfg(target_os = "macos")]
 pub(crate) use mac::*;
 pub use semantic_version::SemanticVersion;
@@ -330,6 +332,12 @@ pub struct ClipboardReadCancellation(Arc<AtomicBool>);
 impl ClipboardReadCancellation {
     pub(crate) fn new() -> Self {
         Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    #[cfg(feature = "clipboard-test-support")]
+    /// Creates a cancellation handle for the supported clipboard-reader test target.
+    pub fn new_for_tests() -> Self {
+        Self::new()
     }
 
     /// Requests cancellation. The worker observes this within its bounded poll interval.

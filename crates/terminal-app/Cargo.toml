@@ -11,6 +11,7 @@ build = "build.rs"
 default = ["wayland"]
 wayland = ["gpui/wayland", "termstead-terminal-render/wayland"]
 x11 = ["gpui/x11", "termstead-terminal-render/x11"]
+clipboard-test-support = ["wayland", "gpui/clipboard-test-support"]
 
 [dependencies]
 clap.workspace = true
@@ -30,3 +31,11 @@ path = "src/lib.rs"
 [[bin]]
 name = "termstead"
 path = "src/main.rs"
+
+[dev-dependencies]
+libc = "0.2"
+
+[[test]]
+name = "clipboard_reader"
+path = "tests/clipboard_reader.rs"
+required-features = ["clipboard-test-support"]
