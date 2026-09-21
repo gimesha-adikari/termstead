@@ -1,8 +1,11 @@
 # Termstead GPUI final real-host acceptance
 
-Acceptance date: `2026-09-22`  
-Branch: `gpui-final-acceptance`  
-Base `main`: `8c4764400b53bbdc9b4a2f7d6d94eeb9ed218c5b`  
+Acceptance date: `2026-09-22`
+
+Branch: `gpui-final-acceptance`
+
+Base `main`: `8c4764400b53bbdc9b4a2f7d6d94eeb9ed218c5b`
+
 GPUI: pinned Termstead GPUI 0.2.2 Blade backend
 
 This is an acceptance record for the existing minimal terminal surface. It
