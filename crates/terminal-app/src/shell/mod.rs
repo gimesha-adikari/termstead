@@ -6,7 +6,7 @@ use gpui::{AppContext, Context, Entity, IntoElement, Render, Window};
 use terminal_core::FullSnapshot;
 
 use super::{AppArgs, BenchmarkConfig, TermsteadView, WorkerHandle};
-use model::WorkspaceState;
+use model::{PaneId, WorkspaceState};
 
 pub struct WindowShell {
     workspace: WorkspaceState,
@@ -14,9 +14,11 @@ pub struct WindowShell {
 }
 
 impl WindowShell {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         snapshot: FullSnapshot,
         worker: WorkerHandle,
+        pane_id: PaneId,
         args: &AppArgs,
         benchmark: BenchmarkConfig,
         started: Instant,
@@ -28,7 +30,7 @@ impl WindowShell {
                 .expect("validated initial terminal snapshot")
         });
         Self {
-            workspace: WorkspaceState::new_single(),
+            workspace: WorkspaceState::new_single_with_pane(pane_id),
             terminal,
         }
     }

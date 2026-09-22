@@ -52,10 +52,14 @@ pub struct TabState {
 }
 
 impl TabState {
+    #[cfg(test)]
     #[must_use]
     pub fn new() -> Self {
+        Self::with_pane(PaneId::new())
+    }
+
+    fn with_pane(active_pane: PaneId) -> Self {
         let id = TabId::new();
-        let active_pane = PaneId::new();
         Self {
             id,
             active_pane,
@@ -72,10 +76,16 @@ pub struct WorkspaceState {
 }
 
 impl WorkspaceState {
+    #[cfg(test)]
     #[must_use]
     pub fn new_single() -> Self {
+        Self::new_single_with_pane(PaneId::new())
+    }
+
+    #[must_use]
+    pub(crate) fn new_single_with_pane(pane: PaneId) -> Self {
         let id = WorkspaceId::new();
-        let tab = TabState::new();
+        let tab = TabState::with_pane(pane);
         let active_tab = tab.id;
         Self {
             id,

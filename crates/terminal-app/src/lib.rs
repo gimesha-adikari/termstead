@@ -4,15 +4,16 @@ use std::collections::VecDeque;
 use std::env;
 use std::ffi::OsStr;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SendError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use clap::Parser;
+use futures::StreamExt;
 use gpui::{
     App, Application, Bounds, Context, ElementInputHandler, FocusHandle, KeyDownEvent, KeyUpEvent,
     ModifiersChangedEvent, MouseButton as GpuiMouseButton, MouseDownEvent, MouseMoveEvent,
@@ -22,16 +23,8 @@ use gpui::{
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use gpui::{ClipboardReadCancellation, ClipboardReadError, ClipboardReadOptions};
 use terminal_core::{
-    AcquireControlRequest, AcquireControlResponse, AttachSessionRequest, AttachSessionResponse,
-    CellWire, ColorWire, CreateSessionRequest, CreateSessionResponse, CursorWire,
-    DeltaSyncResponse, FocusChangedRequest, FullSnapshot, GridSize, KeyInput, ListSessionsRequest,
-    ListSessionsResponse, MouseButton, MouseButtons, MouseEventKind, MouseInput, MouseInputRequest,
-    PasteRequest, RenderDelta, RequestDeltasRequest, Revision, SessionId, SessionLifecycle,
-    SnapshotRequest, SnapshotResponse, TextInputRequest,
-};
-use terminal_ipc::{
-    CAP_FOCUS_INPUT_V1, CAP_MOUSE_INPUT_V1, CAP_PASTE_V1, CAP_RENDER_DELTA_V1,
-    CAP_SEMANTIC_KEY_INPUT_V1, CAPABILITIES_V1, Client, ClientError, MessageKind,
+    CellWire, ColorWire, CursorWire, FullSnapshot, GridSize, KeyInput, MouseButton, MouseButtons,
+    MouseEventKind, MouseInput, RenderDelta, Revision, SessionId,
 };
 use termstead_terminal_render::{
     GridGeometry, KeyEventSample, KeyModifierSample, PaintStats, TerminalModel,
@@ -39,18 +32,17 @@ use termstead_terminal_render::{
     key_input_from_sample,
 };
 
+mod session_hub;
 mod shell;
 
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
 mod vulkan_policy;
-use shell::WindowShell;
+use session_hub::SessionHubHandle as WorkerHandle;
+use shell::{WindowShell, model::PaneId};
 use vulkan_policy::{ExistingVulkanEnvironment, PolicyResolution};
 
-const UI_ACTIVE_PUMP_INTERVAL: Duration = Duration::from_millis(33);
-const UI_IDLE_PUMP_INTERVAL: Duration = Duration::from_millis(250);
-const IPC_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const IPC_IO_TIMEOUT: Duration = Duration::from_millis(500);
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(60);
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
@@ -141,6 +133,7 @@ struct BenchmarkCounterState {
     ipc_delta_responses: AtomicU64,
     ipc_ui_notifications: AtomicU64,
     ui_pump_wakes: AtomicU64,
+    legacy_polling_ticks: AtomicU64,
     measurement_baseline: Mutex<Option<BenchmarkCounterSnapshot>>,
     measurement_started_at: Mutex<Option<Instant>>,
 }
@@ -159,6 +152,7 @@ struct BenchmarkCounterSnapshot {
     ipc_delta_responses: u64,
     ipc_ui_notifications: u64,
     ui_pump_wakes: u64,
+    legacy_polling_ticks: u64,
 }
 
 impl BenchmarkCounterSnapshot {
@@ -194,6 +188,9 @@ impl BenchmarkCounterSnapshot {
                 .ipc_ui_notifications
                 .saturating_sub(baseline.ipc_ui_notifications),
             ui_pump_wakes: self.ui_pump_wakes.saturating_sub(baseline.ui_pump_wakes),
+            legacy_polling_ticks: self
+                .legacy_polling_ticks
+                .saturating_sub(baseline.legacy_polling_ticks),
         }
     }
 }
@@ -290,6 +287,12 @@ impl BenchmarkCounters {
         }
     }
 
+    fn legacy_polling_tick(&self) {
+        if let Some(state) = &self.0 {
+            self.inc(&state.legacy_polling_ticks);
+        }
+    }
+
     fn begin_measurement(&self) {
         let Some(state) = &self.0 else {
             return;
@@ -332,7 +335,7 @@ impl BenchmarkCounters {
             .unwrap_or(elapsed);
         let seconds = measured_elapsed.as_secs_f64().max(f64::EPSILON);
         eprintln!(
-            "TERMSTEAD_BENCHMARK_METRICS scope={scope} scenario={scenario} elapsed_s={seconds:.3} terminal_canvas_paints={} window_paints={} model_updates={} row_cache_rebuilds={} cursor_only_invalidations={} window_invalidations={} snapshot_applications={} delta_applications={} ipc_delta_requests={} ipc_delta_responses={} ipc_ui_notifications={} ui_pump_wakes={} terminal_canvas_paints_per_s={:.3} row_cache_rebuilds_per_s={:.3} model_updates_per_s={:.3} ipc_delta_requests_per_s={:.3} ipc_delta_responses_per_s={:.3}",
+            "TERMSTEAD_BENCHMARK_METRICS scope={scope} scenario={scenario} elapsed_s={seconds:.3} terminal_canvas_paints={} window_paints={} model_updates={} row_cache_rebuilds={} cursor_only_invalidations={} window_invalidations={} snapshot_applications={} delta_applications={} ipc_delta_requests={} ipc_delta_responses={} ipc_ui_notifications={} ui_pump_wakes={} legacy_polling_ticks={} terminal_canvas_paints_per_s={:.3} row_cache_rebuilds_per_s={:.3} model_updates_per_s={:.3} ipc_delta_requests_per_s={:.3} ipc_delta_responses_per_s={:.3}",
             values.terminal_canvas_paints,
             values.window_paints,
             values.model_updates,
@@ -345,6 +348,7 @@ impl BenchmarkCounters {
             values.ipc_delta_responses,
             values.ipc_ui_notifications,
             values.ui_pump_wakes,
+            values.legacy_polling_ticks,
             values.terminal_canvas_paints as f64 / seconds,
             values.row_cache_rebuilds as f64 / seconds,
             values.model_updates as f64 / seconds,
@@ -369,6 +373,7 @@ impl BenchmarkCounterState {
             ipc_delta_responses: self.ipc_delta_responses.load(Ordering::Relaxed),
             ipc_ui_notifications: self.ipc_ui_notifications.load(Ordering::Relaxed),
             ui_pump_wakes: self.ui_pump_wakes.load(Ordering::Relaxed),
+            legacy_polling_ticks: self.legacy_polling_ticks.load(Ordering::Relaxed),
         }
     }
 }
@@ -560,7 +565,6 @@ enum WorkerCommand {
     Focus(bool),
     Mouse(MouseInput),
     Resize(GridSize),
-    Shutdown,
 }
 
 #[derive(Clone, Debug)]
@@ -574,558 +578,8 @@ enum WorkerUpdate {
     Disconnected(String),
 }
 
-/// A bounded command handle shared by GPUI event callbacks.
-///
-/// Required commands apply bounded backpressure so terminal input and
-/// revision acknowledgements are not silently discarded. High-rate mouse
-/// movement is the one intentionally droppable path, and stays in the same
-/// queue so it cannot overtake an ordered press or release.
-#[derive(Clone)]
-struct WorkerHandle {
-    commands: SyncSender<WorkerCommand>,
-    updates: Arc<Mutex<Option<Receiver<WorkerUpdate>>>>,
-    join_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
-    disabled: bool,
-}
-
-impl WorkerHandle {
-    fn disabled() -> Self {
-        let (commands, _receiver) = mpsc::sync_channel(1);
-        let (_updates, update_receiver) = mpsc::sync_channel(1);
-        Self {
-            commands,
-            updates: Arc::new(Mutex::new(Some(update_receiver))),
-            join_handle: Arc::new(Mutex::new(None)),
-            disabled: true,
-        }
-    }
-
-    fn start(
-        args: &AppArgs,
-        sync_enabled: bool,
-        counters: BenchmarkCounters,
-    ) -> Result<(Self, FullSnapshot), String> {
-        let (command_sender, command_receiver) = mpsc::sync_channel(128);
-        let (update_sender, update_receiver) = mpsc::sync_channel(32);
-        let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
-        let worker_args = args.clone();
-        let join_handle = thread::Builder::new()
-            .name("termstead-ipc-client".to_owned())
-            .spawn(move || match connect_session(&worker_args) {
-                Ok((client, binding, snapshot)) => {
-                    let _ = ready_sender.send(Ok(snapshot.clone()));
-                    worker_loop(
-                        client,
-                        binding,
-                        snapshot.revision,
-                        command_receiver,
-                        update_sender,
-                        sync_enabled,
-                        counters,
-                    );
-                }
-                Err(error) => {
-                    let _ = ready_sender.send(Err(error));
-                }
-            })
-            .map_err(|error| format!("failed to start IPC worker: {error}"))?;
-
-        let snapshot = match ready_receiver.recv() {
-            Ok(Ok(snapshot)) => snapshot,
-            Ok(Err(error)) => {
-                let _ = join_handle.join();
-                return Err(error);
-            }
-            Err(_) => {
-                let _ = join_handle.join();
-                return Err("terminald IPC worker exited before connecting".to_owned());
-            }
-        };
-        Ok((
-            Self {
-                commands: command_sender,
-                updates: Arc::new(Mutex::new(Some(update_receiver))),
-                join_handle: Arc::new(Mutex::new(Some(join_handle))),
-                disabled: false,
-            },
-            snapshot,
-        ))
-    }
-
-    fn send(&self, command: WorkerCommand) -> bool {
-        if self.disabled {
-            return true;
-        }
-        if let WorkerCommand::Mouse(input) = &command {
-            if input.kind == MouseEventKind::Move {
-                return match self.commands.try_send(command) {
-                    Ok(()) => true,
-                    Err(TrySendError::Full(command)) => {
-                        eprintln!(
-                            "TERMSTEAD_IPC_COMMAND_DROPPED kind={} reason=command_queue_full",
-                            worker_command_name(&command)
-                        );
-                        false
-                    }
-                    Err(TrySendError::Disconnected(command)) => {
-                        eprintln!(
-                            "TERMSTEAD_IPC_COMMAND_DROPPED kind={} reason=worker_disconnected",
-                            worker_command_name(&command)
-                        );
-                        false
-                    }
-                };
-            }
-        }
-
-        match self.commands.send(command) {
-            Ok(()) => true,
-            Err(SendError(command)) => {
-                eprintln!(
-                    "TERMSTEAD_IPC_COMMAND_DROPPED kind={} reason=worker_disconnected",
-                    worker_command_name(&command)
-                );
-                false
-            }
-        }
-    }
-
-    fn drain(&self) -> Vec<WorkerUpdate> {
-        let Ok(receiver) = self.updates.lock() else {
-            return Vec::new();
-        };
-        let Some(receiver) = receiver.as_ref() else {
-            return Vec::new();
-        };
-        let mut updates = Vec::new();
-        while let Ok(update) = receiver.try_recv() {
-            updates.push(update);
-        }
-        updates
-    }
-
-    fn shutdown(&self) {
-        if let Ok(mut receiver) = self.updates.lock() {
-            receiver.take();
-        }
-        let _ = self.commands.send(WorkerCommand::Shutdown);
-        if let Ok(mut join_handle) = self.join_handle.lock()
-            && let Some(join_handle) = join_handle.take()
-        {
-            let _ = join_handle.join();
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct SessionBinding {
-    session_id: SessionId,
-    attachment_id: terminal_core::AttachmentId,
-}
-
-fn connect_session(args: &AppArgs) -> Result<(Client, SessionBinding, FullSnapshot), String> {
-    let socket = args.socket.clone().unwrap_or_else(default_socket_path);
-    let mut client = Client::connect_with_timeout(&socket, IPC_IO_TIMEOUT)
-        .map_err(|error| connection_error(&socket, error))?;
-    let capabilities = client.daemon_capabilities();
-    let required = CAP_RENDER_DELTA_V1
-        | CAP_SEMANTIC_KEY_INPUT_V1
-        | CAP_PASTE_V1
-        | CAP_FOCUS_INPUT_V1
-        | CAP_MOUSE_INPUT_V1;
-    if capabilities & required != required {
-        return Err(format!(
-            "terminald at {} lacks required Phase 1 client capabilities (got 0x{capabilities:x}, need 0x{required:x})",
-            socket.display()
-        ));
-    }
-    if capabilities & CAPABILITIES_V1 != CAPABILITIES_V1 {
-        return Err("terminald capability negotiation returned an incompatible set".to_owned());
-    }
-
-    let session_id = if args.new {
-        let response: CreateSessionResponse = client
-            .request(
-                MessageKind::CreateSessionRequest,
-                MessageKind::CreateSessionResponse,
-                &CreateSessionRequest {
-                    cwd: None,
-                    shell: None,
-                    argv: Vec::new(),
-                    size: GridSize::default(),
-                },
-            )
-            .map_err(|error| format!("failed to create a terminal session: {error}"))?;
-        response.session_id
-    } else if let Some(session) = &args.session {
-        session
-            .parse::<SessionId>()
-            .map_err(|error| format!("invalid --session value {session:?}: {error}"))?
-    } else {
-        let response: ListSessionsResponse = client
-            .request(
-                MessageKind::ListSessionsRequest,
-                MessageKind::ListSessionsResponse,
-                &ListSessionsRequest,
-            )
-            .map_err(|error| format!("failed to list terminal sessions: {error}"))?;
-        response
-            .sessions
-            .into_iter()
-            .find(|session| session.lifecycle != SessionLifecycle::Exited)
-            .map(|session| session.session_id)
-            .ok_or_else(|| "terminald has no running sessions; retry with --new".to_owned())?
-    };
-
-    let attached: AttachSessionResponse = client
-        .request(
-            MessageKind::AttachSessionRequest,
-            MessageKind::AttachSessionResponse,
-            &AttachSessionRequest { session_id },
-        )
-        .map_err(|error| format!("failed to attach session {session_id}: {error}"))?;
-    let binding = SessionBinding {
-        session_id,
-        attachment_id: attached.attachment_id,
-    };
-    let _: AcquireControlResponse = client
-        .request(
-            MessageKind::AcquireControlRequest,
-            MessageKind::AcquireControlResponse,
-            &AcquireControlRequest {
-                session_id,
-                attachment_id: attached.attachment_id,
-            },
-        )
-        .map_err(|error| format!("failed to acquire terminal control: {error}"))?;
-
-    let mut last_error = None;
-    for _ in 0..20 {
-        match client.request::<SnapshotRequest, SnapshotResponse>(
-            MessageKind::SnapshotRequest,
-            MessageKind::SnapshotResponse,
-            &SnapshotRequest {
-                session_id,
-                attachment_id: attached.attachment_id,
-            },
-        ) {
-            Ok(response) => return Ok((client, binding, response.snapshot)),
-            Err(error) => {
-                last_error = Some(error);
-                thread::sleep(Duration::from_millis(50));
-            }
-        }
-    }
-    Err(format!(
-        "failed to obtain the initial terminal snapshot: {}",
-        last_error
-            .map(|error| error.to_string())
-            .unwrap_or_else(|| "unknown IPC error".to_owned())
-    ))
-}
-
-fn worker_loop(
-    mut client: Client,
-    binding: SessionBinding,
-    initial_revision: Revision,
-    commands: Receiver<WorkerCommand>,
-    updates: SyncSender<WorkerUpdate>,
-    sync_enabled: bool,
-    counters: BenchmarkCounters,
-) {
-    let mut acknowledged_revision = initial_revision;
-    let mut in_flight_revision = initial_revision;
-    let mut awaiting_acknowledgement = false;
-    let mut quit = false;
-    while !quit {
-        let timeout = if !sync_enabled || awaiting_acknowledgement {
-            IPC_IDLE_POLL_INTERVAL
-        } else {
-            Duration::from_millis(1)
-        };
-        match commands.recv_timeout(timeout) {
-            Ok(command) => match command {
-                WorkerCommand::Acknowledge(revision) => {
-                    if !awaiting_acknowledgement || revision == in_flight_revision {
-                        acknowledged_revision = revision;
-                        awaiting_acknowledgement = false;
-                    }
-                }
-                WorkerCommand::RequestSnapshot => match request_snapshot(&mut client, binding) {
-                    Ok(snapshot) => {
-                        in_flight_revision = snapshot.revision;
-                        awaiting_acknowledgement = true;
-                        if updates.send(WorkerUpdate::Snapshot(snapshot)).is_err() {
-                            quit = true;
-                        }
-                    }
-                    Err(error) => {
-                        let _ = updates.send(WorkerUpdate::Disconnected(error.to_string()));
-                        quit = true;
-                    }
-                },
-                WorkerCommand::Text(text) => send_text(&mut client, binding, text, &updates),
-                WorkerCommand::Key(input) => send_key(&mut client, binding, input, &updates),
-                WorkerCommand::Paste(text) => send_paste(&mut client, binding, text, &updates),
-                WorkerCommand::Focus(focused) => {
-                    send_focus(&mut client, binding, focused, &updates)
-                }
-                WorkerCommand::Mouse(input) => send_mouse(&mut client, binding, input, &updates),
-                WorkerCommand::Resize(size) => send_resize(&mut client, binding, size, &updates),
-                WorkerCommand::Shutdown => quit = true,
-            },
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => quit = true,
-        }
-
-        if sync_enabled && !quit && !awaiting_acknowledgement {
-            counters.ipc_delta_request();
-            let delta_result = request_deltas(&mut client, binding, acknowledged_revision);
-            if delta_result.is_ok() {
-                counters.ipc_delta_response();
-            }
-            match delta_result {
-                Ok(WorkerUpdate::Deltas {
-                    deltas,
-                    current_revision,
-                }) => {
-                    in_flight_revision = deltas
-                        .last()
-                        .map(|delta| delta.new_revision)
-                        .unwrap_or(current_revision);
-                    awaiting_acknowledgement = true;
-                    if updates
-                        .send(WorkerUpdate::Deltas {
-                            deltas,
-                            current_revision,
-                        })
-                        .is_err()
-                    {
-                        quit = true;
-                    }
-                }
-                Ok(WorkerUpdate::Snapshot(snapshot)) => {
-                    in_flight_revision = snapshot.revision;
-                    awaiting_acknowledgement = true;
-                    if updates.send(WorkerUpdate::Snapshot(snapshot)).is_err() {
-                        quit = true;
-                    }
-                }
-                Ok(WorkerUpdate::Error(error)) => {
-                    if updates.send(WorkerUpdate::Error(error)).is_err() {
-                        quit = true;
-                    }
-                }
-                Ok(WorkerUpdate::Disconnected(error)) => {
-                    let _ = updates.send(WorkerUpdate::Disconnected(error));
-                    quit = true;
-                }
-                Err(error) => {
-                    let _ = updates.send(WorkerUpdate::Disconnected(error.to_string()));
-                    quit = true;
-                }
-            }
-        }
-    }
-
-    let _ = client.request::<_, terminal_core::ReleaseControlResponse>(
-        MessageKind::ReleaseControlRequest,
-        MessageKind::ReleaseControlResponse,
-        &terminal_core::ReleaseControlRequest {
-            session_id: binding.session_id,
-            attachment_id: binding.attachment_id,
-        },
-    );
-    let _ = client.request::<_, terminal_core::DetachSessionResponse>(
-        MessageKind::DetachSessionRequest,
-        MessageKind::DetachSessionResponse,
-        &terminal_core::DetachSessionRequest {
-            session_id: binding.session_id,
-            attachment_id: binding.attachment_id,
-        },
-    );
-}
-
-fn worker_command_name(command: &WorkerCommand) -> &'static str {
-    match command {
-        WorkerCommand::Acknowledge(_) => "acknowledge",
-        WorkerCommand::RequestSnapshot => "request_snapshot",
-        WorkerCommand::Text(_) => "text",
-        WorkerCommand::Key(_) => "key",
-        WorkerCommand::Paste(_) => "paste",
-        WorkerCommand::Focus(_) => "focus",
-        WorkerCommand::Mouse(input) => match input.kind {
-            MouseEventKind::Move => "mouse_move",
-            MouseEventKind::Press => "mouse_press",
-            MouseEventKind::Release => "mouse_release",
-            MouseEventKind::WheelUp => "mouse_wheel_up",
-            MouseEventKind::WheelDown => "mouse_wheel_down",
-        },
-        WorkerCommand::Resize(_) => "resize",
-        WorkerCommand::Shutdown => "shutdown",
-    }
-}
-
-fn request_snapshot(
-    client: &mut Client,
-    binding: SessionBinding,
-) -> Result<FullSnapshot, ClientError> {
-    Ok(client
-        .request::<SnapshotRequest, SnapshotResponse>(
-            MessageKind::SnapshotRequest,
-            MessageKind::SnapshotResponse,
-            &SnapshotRequest {
-                session_id: binding.session_id,
-                attachment_id: binding.attachment_id,
-            },
-        )?
-        .snapshot)
-}
-
-fn request_deltas(
-    client: &mut Client,
-    binding: SessionBinding,
-    from_revision: Revision,
-) -> Result<WorkerUpdate, ClientError> {
-    let response: DeltaSyncResponse = client.request(
-        MessageKind::RequestDeltasRequest,
-        MessageKind::RequestDeltasResponse,
-        &RequestDeltasRequest {
-            session_id: binding.session_id,
-            attachment_id: binding.attachment_id,
-            from_revision,
-        },
-    )?;
-    Ok(match response {
-        DeltaSyncResponse::Deltas {
-            deltas,
-            current_revision,
-        } => WorkerUpdate::Deltas {
-            deltas,
-            current_revision,
-        },
-        DeltaSyncResponse::SnapshotRequired { .. } => {
-            WorkerUpdate::Snapshot(request_snapshot(client, binding)?)
-        }
-    })
-}
-
-fn send_text(
-    client: &mut Client,
-    binding: SessionBinding,
-    text: String,
-    updates: &SyncSender<WorkerUpdate>,
-) {
-    let result = client.request::<TextInputRequest, terminal_core::TextInputResponse>(
-        MessageKind::TextInputRequest,
-        MessageKind::TextInputResponse,
-        &TextInputRequest {
-            session_id: binding.session_id,
-            attachment_id: binding.attachment_id,
-            text,
-        },
-    );
-    send_input_result(result.map(|_| ()), updates);
-}
-
-fn send_key(
-    client: &mut Client,
-    binding: SessionBinding,
-    input: KeyInput,
-    updates: &SyncSender<WorkerUpdate>,
-) {
-    let result = client.request::<terminal_core::KeyInputRequest, terminal_core::KeyInputResponse>(
-        MessageKind::KeyInputRequest,
-        MessageKind::KeyInputResponse,
-        &terminal_core::KeyInputRequest {
-            session_id: binding.session_id,
-            attachment_id: binding.attachment_id,
-            input,
-        },
-    );
-    send_input_result(result.map(|_| ()), updates);
-}
-
-fn send_paste(
-    client: &mut Client,
-    binding: SessionBinding,
-    text: String,
-    updates: &SyncSender<WorkerUpdate>,
-) {
-    let result = client.request::<PasteRequest, terminal_core::PasteResponse>(
-        MessageKind::PasteRequest,
-        MessageKind::PasteResponse,
-        &PasteRequest {
-            session_id: binding.session_id,
-            attachment_id: binding.attachment_id,
-            text,
-        },
-    );
-    send_input_result(result.map(|_| ()), updates);
-}
-
-fn send_focus(
-    client: &mut Client,
-    binding: SessionBinding,
-    focused: bool,
-    updates: &SyncSender<WorkerUpdate>,
-) {
-    let result = client.request::<FocusChangedRequest, terminal_core::FocusChangedResponse>(
-        MessageKind::FocusChangedRequest,
-        MessageKind::FocusChangedResponse,
-        &FocusChangedRequest {
-            session_id: binding.session_id,
-            attachment_id: binding.attachment_id,
-            focused,
-        },
-    );
-    send_input_result(result.map(|_| ()), updates);
-}
-
-fn send_mouse(
-    client: &mut Client,
-    binding: SessionBinding,
-    input: MouseInput,
-    updates: &SyncSender<WorkerUpdate>,
-) {
-    let result = client.request::<MouseInputRequest, terminal_core::MouseInputResponse>(
-        MessageKind::MouseInputRequest,
-        MessageKind::MouseInputResponse,
-        &MouseInputRequest {
-            session_id: binding.session_id,
-            attachment_id: binding.attachment_id,
-            input,
-        },
-    );
-    send_input_result(result.map(|_| ()), updates);
-}
-
-fn send_resize(
-    client: &mut Client,
-    binding: SessionBinding,
-    size: GridSize,
-    updates: &SyncSender<WorkerUpdate>,
-) {
-    let result = client.request::<terminal_core::ResizeRequest, terminal_core::ResizeResponse>(
-        MessageKind::ResizeRequest,
-        MessageKind::ResizeResponse,
-        &terminal_core::ResizeRequest {
-            session_id: binding.session_id,
-            attachment_id: binding.attachment_id,
-            size,
-        },
-    );
-    send_input_result(result.map(|_| ()), updates);
-}
-
-fn send_input_result(result: Result<(), ClientError>, updates: &SyncSender<WorkerUpdate>) {
-    if let Err(error) = result {
-        let _ = updates.send(WorkerUpdate::Error(format!(
-            "daemon input request failed: {error}"
-        )));
-    }
-}
-
+// The application retains this name at the view boundary while the actual
+// implementation lives in the process-wide SessionHub module.
 fn default_socket_path() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
@@ -1134,7 +588,8 @@ fn default_socket_path() -> PathBuf {
         .join("daemon.sock")
 }
 
-fn connection_error(socket: &Path, error: ClientError) -> String {
+#[cfg(test)]
+fn connection_error(socket: &Path, error: terminal_ipc::ClientError) -> String {
     format!(
         "cannot connect to terminald at {}: {error}. Start terminald first or pass --socket PATH",
         socket.display()
@@ -1169,8 +624,10 @@ struct TermsteadView {
     buttons_down: MouseButtons,
     last_bounds: Option<Bounds<gpui::Pixels>>,
     pending_resize: Option<(GridSize, Instant)>,
+    resize_wake_scheduled: bool,
     last_resize: Option<GridSize>,
     last_blink: Instant,
+    cursor_wake_scheduled: bool,
     started: Instant,
     startup_reported: bool,
     status: Option<String>,
@@ -1210,8 +667,10 @@ impl TermsteadView {
             buttons_down: MouseButtons::empty(),
             last_bounds: None,
             pending_resize: None,
+            resize_wake_scheduled: false,
             last_resize: None,
             last_blink: Instant::now(),
+            cursor_wake_scheduled: false,
             started,
             startup_reported: false,
             status: None,
@@ -1247,10 +706,9 @@ impl TermsteadView {
         Ok(view)
     }
 
-    fn pump(&mut self, cx: &mut Context<Self>) -> Duration {
+    fn pump(&mut self, cx: &mut Context<Self>) {
         self.counters.ui_pump_wake();
         let mut changed = false;
-        let mut active = false;
         for update in self.worker.drain() {
             self.counters.ipc_ui_notification();
             match update {
@@ -1259,11 +717,9 @@ impl TermsteadView {
                         self.counters.snapshot_application();
                         self.counters.model_update();
                         changed = true;
-                        active = true;
                         self.status = None;
                     }
                     Err(error) => {
-                        active = true;
                         self.status = Some(format!("invalid recovery snapshot: {error}"));
                     }
                 },
@@ -1280,7 +736,6 @@ impl TermsteadView {
                                 self.counters.delta_application();
                                 self.counters.model_update();
                                 changed = true;
-                                active = true;
                                 eprintln!(
                                     "TERMSTEAD_DELTA base={} new={} rows_changed={} cells_changed={} cursor_changed={} size_changed={} model_apply_us={}",
                                     report.old_revision.0,
@@ -1293,7 +748,6 @@ impl TermsteadView {
                                 );
                             }
                             Err(error) => {
-                                active = true;
                                 self.status =
                                     Some(format!("delta chain requires snapshot: {error}"));
                                 self.worker.send(WorkerCommand::RequestSnapshot);
@@ -1315,13 +769,11 @@ impl TermsteadView {
                     self.status = Some(error.clone());
                     eprintln!("termstead: {error}");
                     changed = true;
-                    active = true;
                 }
                 WorkerUpdate::Disconnected(error) => {
                     self.status = Some(format!("terminald disconnected: {error}"));
                     eprintln!("termstead: terminald disconnected: {error}");
                     changed = true;
-                    active = true;
                 }
             }
         }
@@ -1333,16 +785,11 @@ impl TermsteadView {
             self.last_blink = Instant::now();
             self.counters.cursor_only_invalidation();
             changed = true;
-            active = true;
         }
-        let resize_pending = self.pending_resize.is_some();
-        let resize_sent = self.flush_resize();
-        active |= resize_pending || resize_sent || self.pending_resize.is_some();
         if changed {
             self.counters.window_invalidation();
             cx.notify();
         }
-        pump_interval(active)
     }
 
     fn note_resize(&mut self, bounds: Bounds<gpui::Pixels>, window: &Window) {
@@ -1386,6 +833,25 @@ impl TermsteadView {
             return true;
         }
         true
+    }
+
+    fn schedule_resize_wake(&mut self) -> bool {
+        if self.pending_resize.is_some() && !self.resize_wake_scheduled {
+            self.resize_wake_scheduled = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn schedule_cursor_wake(&mut self) -> bool {
+        if self.cursor_blink_enabled && self.model.cursor().blinking && !self.cursor_wake_scheduled
+        {
+            self.cursor_wake_scheduled = true;
+            true
+        } else {
+            false
+        }
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1718,6 +1184,8 @@ impl Render for TermsteadView {
         let terminal = canvas(
             |_bounds, _window, _cx| (),
             move |bounds, (), window, cx| {
+                let mut schedule_resize = false;
+                let mut schedule_cursor = false;
                 entity.update(cx, |view, cx| {
                     view.last_bounds = Some(bounds);
                     view.counters.terminal_canvas_paint();
@@ -1755,12 +1223,44 @@ impl Render for TermsteadView {
                         );
                     }
                     view.note_resize(bounds, window);
+                    schedule_resize = view.schedule_resize_wake();
+                    schedule_cursor = view.schedule_cursor_wake();
                     window.handle_input(
                         &view.focus,
                         ElementInputHandler::new(bounds, entity.clone()),
                         &*cx,
                     );
                 });
+                if schedule_resize {
+                    let resize_entity = entity.clone();
+                    window
+                        .spawn(cx, async move |cx| {
+                            Timer::after(RESIZE_DEBOUNCE).await;
+                            let _ = cx.update(|_, cx| {
+                                resize_entity.update(cx, |view, cx| {
+                                    view.resize_wake_scheduled = false;
+                                    if view.flush_resize() {
+                                        cx.notify();
+                                    }
+                                })
+                            });
+                        })
+                        .detach();
+                }
+                if schedule_cursor {
+                    let cursor_entity = entity.clone();
+                    window
+                        .spawn(cx, async move |cx| {
+                            Timer::after(CURSOR_BLINK_INTERVAL).await;
+                            let _ = cx.update(|_, cx| {
+                                cursor_entity.update(cx, |view, cx| {
+                                    view.cursor_wake_scheduled = false;
+                                    view.pump(cx);
+                                })
+                            });
+                        })
+                        .detach();
+                }
             },
         );
         div()
@@ -1776,14 +1276,6 @@ impl Render for TermsteadView {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_scroll_wheel(cx.listener(Self::on_scroll))
             .child(terminal.size_full())
-    }
-}
-
-fn pump_interval(active: bool) -> Duration {
-    if active {
-        UI_ACTIVE_PUMP_INTERVAL
-    } else {
-        UI_IDLE_PUMP_INTERVAL
     }
 }
 
@@ -2013,10 +1505,16 @@ fn run_with_args(args: AppArgs) -> Result<(), String> {
     }
 
     let started = Instant::now();
+    let pane_id = PaneId::new();
     let (worker, mut snapshot) = if benchmark.mode == BenchmarkMode::StaticTerminal {
         (WorkerHandle::disabled(), static_benchmark_snapshot())
     } else {
-        WorkerHandle::start(&args, benchmark.sync_enabled, benchmark.counters.clone())?
+        WorkerHandle::start(
+            &args,
+            benchmark.sync_enabled,
+            benchmark.counters.clone(),
+            pane_id,
+        )?
     };
     if args.benchmark_force_cursor_blink {
         snapshot.cursor.blinking = true;
@@ -2032,6 +1530,7 @@ fn run_with_args(args: AppArgs) -> Result<(), String> {
     let exit_after = args.exit_after_ms.map(Duration::from_millis);
     let measurement_after = args.benchmark_measure_after_ms.map(Duration::from_millis);
     let measurement_counters = benchmark.counters.clone();
+    let mut ui_wake_receiver = worker.take_ui_wake_receiver();
     Application::new().run(move |cx: &mut App| {
         let window_args = args.clone();
         let window_worker = worker.clone();
@@ -2051,6 +1550,7 @@ fn run_with_args(args: AppArgs) -> Result<(), String> {
                     WindowShell::new(
                         window_snapshot,
                         window_worker,
+                        pane_id,
                         &window_args,
                         benchmark,
                         started,
@@ -2146,21 +1646,23 @@ fn run_with_args(args: AppArgs) -> Result<(), String> {
                         })
                         .detach();
                 }
-                let pump_entity = terminal_entity.clone();
-                window
-                    .spawn(cx, async move |cx| {
-                        let mut pump_interval = UI_ACTIVE_PUMP_INTERVAL;
-                        loop {
-                            Timer::after(pump_interval).await;
-                            match cx
-                                .update(|_, cx| pump_entity.update(cx, |view, cx| view.pump(cx)))
-                            {
-                                Ok(next_interval) => pump_interval = next_interval,
-                                Err(_) => break,
+                if let Some(mut wake_receiver) = ui_wake_receiver.take() {
+                    let pump_entity = terminal_entity.clone();
+                    window
+                        .spawn(cx, async move |cx| {
+                            while wake_receiver.next().await.is_some() {
+                                if cx
+                                    .update(|_, cx| {
+                                        pump_entity.update(cx, |view, cx| view.pump(cx))
+                                    })
+                                    .is_err()
+                                {
+                                    break;
+                                }
                             }
-                        }
-                    })
-                    .detach();
+                        })
+                        .detach();
+                }
                 if let Some(exit_after) = exit_after {
                     window
                         .spawn(cx, async move |cx| {
@@ -2291,6 +1793,7 @@ fn utf16_to_byte(text: &str, index: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use terminal_ipc::ClientError;
 
     #[test]
     fn utf16_ranges_handle_non_bmp_composition() {
@@ -2342,68 +1845,6 @@ mod tests {
         assert!(modifiers.contains(terminal_core::KeyModifiers::SUPER));
         assert!(modifiers.contains(terminal_core::KeyModifiers::CAPS_LOCK));
         assert!(modifiers.contains(terminal_core::KeyModifiers::NUM_LOCK));
-    }
-
-    #[test]
-    fn idle_pump_backoff_keeps_active_updates_responsive() {
-        assert_eq!(pump_interval(true), Duration::from_millis(33));
-        assert_eq!(pump_interval(false), Duration::from_millis(250));
-        assert!(pump_interval(false) > pump_interval(true));
-    }
-
-    #[test]
-    fn mouse_moves_drop_without_reordering_when_command_queue_is_full() {
-        let (commands, _receiver) = mpsc::sync_channel(1);
-        let handle = WorkerHandle {
-            commands,
-            updates: Arc::new(Mutex::new(Some(mpsc::channel().1))),
-            join_handle: Arc::new(Mutex::new(None)),
-            disabled: false,
-        };
-        let first = MouseInput {
-            kind: MouseEventKind::Move,
-            button: None,
-            buttons_down: MouseButtons::empty(),
-            column: 1,
-            row: 2,
-            modifiers: terminal_core::KeyModifiers::empty(),
-        };
-        let second = MouseInput {
-            column: 7,
-            row: 8,
-            ..first.clone()
-        };
-
-        assert!(handle.send(WorkerCommand::Mouse(first)));
-        assert!(!handle.send(WorkerCommand::Mouse(second)));
-    }
-
-    #[test]
-    fn worker_shutdown_drops_updates_and_joins_thread() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        let (commands, receiver) = mpsc::sync_channel(1);
-        let (updates, update_receiver) = mpsc::sync_channel(1);
-        let joined = Arc::new(AtomicBool::new(false));
-        let thread_joined = joined.clone();
-        let join_handle = thread::spawn(move || {
-            assert!(matches!(receiver.recv(), Ok(WorkerCommand::Shutdown)));
-            assert!(
-                updates
-                    .send(WorkerUpdate::Error("shutdown".to_owned()))
-                    .is_err()
-            );
-            thread_joined.store(true, Ordering::Release);
-        });
-        let handle = WorkerHandle {
-            commands,
-            updates: Arc::new(Mutex::new(Some(update_receiver))),
-            join_handle: Arc::new(Mutex::new(Some(join_handle))),
-            disabled: false,
-        };
-
-        handle.shutdown();
-        assert!(joined.load(Ordering::Acquire));
     }
 
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
