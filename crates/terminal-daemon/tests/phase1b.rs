@@ -135,7 +135,7 @@ fn protocol_minor_zero_client_remains_compatible() {
         MessageKind::DaemonHello
     );
     let hello: DaemonHello = decode_body(&frame.body).expect("decode daemon hello");
-    assert_eq!(hello.protocol_minor, 1);
+    assert_eq!(hello.protocol_minor, 0);
     assert_eq!(hello.minimum_client_minor, 0);
 }
 

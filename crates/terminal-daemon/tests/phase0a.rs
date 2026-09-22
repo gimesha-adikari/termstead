@@ -318,6 +318,42 @@ fn persistence_and_detached_output_survive_client_disconnects() {
 }
 
 #[test]
+fn one_connection_can_attach_and_route_two_sessions() {
+    let process = DaemonProcess::start();
+    let first_session = process.create_session();
+    let second_session = process.create_session();
+    let mut client = process.client();
+
+    let first = attach(&mut client, first_session);
+    let second = attach(&mut client, second_session);
+    assert_ne!(first.attachment_id, second.attachment_id);
+
+    let first_snapshot: terminal_core::SnapshotResponse = client
+        .request::<_, terminal_core::SnapshotResponse>(
+            MessageKind::SnapshotRequest,
+            MessageKind::SnapshotResponse,
+            &SnapshotRequest {
+                session_id: first_session,
+                attachment_id: first.attachment_id,
+            },
+        )
+        .expect("route first session snapshot");
+    let second_snapshot: terminal_core::SnapshotResponse = client
+        .request::<_, terminal_core::SnapshotResponse>(
+            MessageKind::SnapshotRequest,
+            MessageKind::SnapshotResponse,
+            &SnapshotRequest {
+                session_id: second_session,
+                attachment_id: second.attachment_id,
+            },
+        )
+        .expect("route second session snapshot");
+
+    assert_eq!(first_snapshot.snapshot.session_id, first_session);
+    assert_eq!(second_snapshot.snapshot.session_id, second_session);
+}
+
+#[test]
 fn resize_updates_term_and_pty_dimensions() {
     let process = DaemonProcess::start();
     let session_id = process.create_session();

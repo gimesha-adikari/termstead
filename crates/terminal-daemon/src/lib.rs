@@ -8,9 +8,9 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -20,20 +20,23 @@ use terminal_core::{
     DaemonHello, DeltaSyncResponse, DetachSessionRequest, DetachSessionResponse, ErrorCode,
     ErrorResponse, FocusChangedRequest, FullSnapshot, InputDispatchResponse, KeyInputRequest,
     ListSessionsRequest, ListSessionsResponse, MouseInputRequest, PasteRequest,
-    ReleaseControlRequest, ReleaseControlResponse, RenderDelta, RequestDeltasRequest,
-    ResizeRequest, ResizeResponse, SessionId, SessionSummary, SnapshotRequest, SnapshotResponse,
-    TextInputRequest, TextInputResponse, TitleChangedEvent,
+    ReleaseControlRequest, ReleaseControlResponse, RenderDelta, RenderReadyEvent,
+    RequestDeltasRequest, ResizeRequest, ResizeResponse, SessionId, SessionSummary,
+    SnapshotRequest, SnapshotResponse, TextInputRequest, TextInputResponse, TitleChangedEvent,
 };
 use terminal_engine::{Engine, EngineError, EngineEvent, EngineHandle};
 use terminal_ipc::{
-    CAPABILITIES_V1, FrameError, MIN_PROTOCOL_MINOR, MessageKind, PROTOCOL_MINOR, decode_body,
-    encode_body, read_frame, write_message,
+    CAPABILITIES_V1, CAPABILITIES_V2, FrameError, MIN_PROTOCOL_MINOR, MessageKind, PROTOCOL_MINOR,
+    decode_body, encode_body, read_frame, write_message,
 };
 use thiserror::Error;
 
 const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_DELTA_JOURNAL_ENTRIES: usize = 256;
 const MAX_DELTA_JOURNAL_BYTES: usize = 8 * 1024 * 1024;
+const MAX_EVENT_QUEUE_ENTRIES: usize = 64;
+const MAX_RENDER_READY_SESSIONS: usize = 64;
+const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Error)]
 pub enum DaemonError {
@@ -153,7 +156,7 @@ pub struct Session {
     id: SessionId,
     engine: EngineHandle,
     access: Arc<Mutex<AccessState>>,
-    subscribers: Arc<Mutex<HashMap<u64, Sender<DaemonEvent>>>>,
+    subscribers: Arc<Mutex<HashMap<u64, Subscriber>>>,
     render_sync: Arc<Mutex<()>>,
     journal: Arc<Mutex<DeltaJournal>>,
 }
@@ -262,13 +265,109 @@ impl DeltaJournal {
     }
 }
 
-/// Compatibility notifications retained from Phase 0A. RenderDelta delivery deliberately uses
-/// the request/recovery journal in Phase 1A, so a slow event socket cannot block PTY processing.
-#[derive(Debug)]
+/// Compatibility notifications retained from Phase 0A. Render-ready is a bounded wake hint;
+/// RenderDelta delivery remains authoritative through the request/recovery journal.
+#[derive(Clone, Debug)]
 enum DaemonEvent {
     ChildExited(ChildExitedEvent),
     TitleChanged(TitleChangedEvent),
     Bell(BellEvent),
+    RenderReady(RenderReadyEvent),
+}
+
+#[derive(Clone)]
+struct Subscriber {
+    sink: Arc<DaemonEventSink>,
+    render_ready: bool,
+}
+
+struct DaemonEventSink {
+    state: Mutex<DaemonEventQueue>,
+    wake: Condvar,
+}
+
+struct DaemonEventQueue {
+    render_ready_by_session: HashMap<SessionId, terminal_core::Revision>,
+    ordered: VecDeque<DaemonEvent>,
+    closed: bool,
+}
+
+impl DaemonEventSink {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(DaemonEventQueue {
+                render_ready_by_session: HashMap::new(),
+                ordered: VecDeque::new(),
+                closed: false,
+            }),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn push(&self, event: DaemonEvent) -> Result<(), ()> {
+        let mut state = self.state.lock().expect("daemon event mutex poisoned");
+        if state.closed {
+            return Err(());
+        }
+        match event {
+            DaemonEvent::RenderReady(event) => {
+                if let Some(existing) = state.render_ready_by_session.get_mut(&event.session_id) {
+                    if event.revision > *existing {
+                        *existing = event.revision;
+                    }
+                } else if state.render_ready_by_session.len() >= MAX_RENDER_READY_SESSIONS {
+                    state.closed = true;
+                    self.wake.notify_one();
+                    return Err(());
+                } else {
+                    state
+                        .render_ready_by_session
+                        .insert(event.session_id, event.revision);
+                }
+            }
+            other => {
+                if state.ordered.len() >= MAX_EVENT_QUEUE_ENTRIES {
+                    state.closed = true;
+                    self.wake.notify_one();
+                    return Err(());
+                }
+                state.ordered.push_back(other);
+            }
+        }
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    fn pop(&self) -> Option<DaemonEvent> {
+        let mut state = self.state.lock().expect("daemon event mutex poisoned");
+        loop {
+            if state.closed {
+                return None;
+            }
+            if let Some(event) = state.ordered.pop_front() {
+                return Some(event);
+            }
+            if let Some((session_id, revision)) = state
+                .render_ready_by_session
+                .iter()
+                .next()
+                .map(|(session_id, revision)| (*session_id, *revision))
+            {
+                state.render_ready_by_session.remove(&session_id);
+                return Some(DaemonEvent::RenderReady(RenderReadyEvent {
+                    session_id,
+                    revision,
+                }));
+            }
+            state = self.wake.wait(state).expect("daemon event mutex poisoned");
+        }
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().expect("daemon event mutex poisoned");
+        state.closed = true;
+        self.wake.notify_one();
+    }
 }
 
 impl Session {
@@ -294,7 +393,8 @@ impl Session {
         &self,
         connection_id: u64,
         attachment_id: terminal_core::AttachmentId,
-        events: Sender<DaemonEvent>,
+        events: Arc<DaemonEventSink>,
+        render_ready: bool,
     ) -> Result<AttachSessionResponse, RequestError> {
         self.publish_render_delta()?;
         self.access
@@ -311,7 +411,13 @@ impl Session {
         self.subscribers
             .lock()
             .expect("session subscribers mutex poisoned")
-            .insert(connection_id, events);
+            .insert(
+                connection_id,
+                Subscriber {
+                    sink: events,
+                    render_ready,
+                },
+            );
         let summary = self.summary();
         Ok(AttachSessionResponse {
             session_id: self.id,
@@ -452,7 +558,9 @@ impl Session {
         self.engine
             .resize(size)
             .map_err(RequestError::from_engine)?;
-        self.publish_render_delta_locked()?;
+        if let Some(delta) = self.publish_render_delta_locked()? {
+            self.publish_render_ready(delta.new_revision);
+        }
         Ok(())
     }
 
@@ -526,6 +634,9 @@ impl Session {
             .collect_render_delta_and_snapshot()
             .map_err(RequestError::from_engine)?;
         self.record_render_delta(delta.as_ref())?;
+        if let Some(delta) = delta.as_ref() {
+            self.publish_render_ready(delta.new_revision);
+        }
         Ok(snapshot)
     }
 
@@ -543,7 +654,9 @@ impl Session {
             .render_sync
             .lock()
             .expect("session render mutex poisoned");
-        self.publish_render_delta_locked()?;
+        if let Some(delta) = self.publish_render_delta_locked()? {
+            self.publish_render_ready(delta.new_revision);
+        }
         let current_revision = self.engine.summary().revision;
         if from_revision > current_revision {
             return Err(RequestError::new(
@@ -637,10 +750,20 @@ impl Session {
                 | EngineEvent::ChildExit(_)
                 | EngineEvent::Exit
         );
-        if should_publish {
-            if let Err(error) = self.publish_render_delta() {
-                eprintln!("termstead: failed to commit render delta: {error:?}");
+        let committed_revision = if should_publish {
+            match self.publish_render_delta() {
+                Ok(Some(delta)) => Some(delta.new_revision),
+                Ok(None) => None,
+                Err(error) => {
+                    eprintln!("termstead: failed to commit render delta: {error:?}");
+                    None
+                }
             }
+        } else {
+            None
+        };
+        if let Some(revision) = committed_revision {
+            self.publish_render_ready(revision);
         }
         let revision = self.engine.summary().revision;
         let event = match event {
@@ -672,11 +795,35 @@ impl Session {
             .cloned()
             .collect();
         for subscriber in subscribers {
-            let _ = subscriber.send(match &event {
+            if matches!(&event, DaemonEvent::RenderReady(_)) && !subscriber.render_ready {
+                continue;
+            }
+            let _ = subscriber.sink.push(match &event {
                 DaemonEvent::ChildExited(value) => DaemonEvent::ChildExited(value.clone()),
                 DaemonEvent::TitleChanged(value) => DaemonEvent::TitleChanged(value.clone()),
                 DaemonEvent::Bell(value) => DaemonEvent::Bell(value.clone()),
+                DaemonEvent::RenderReady(value) => DaemonEvent::RenderReady(value.clone()),
             });
+        }
+    }
+
+    fn publish_render_ready(&self, revision: terminal_core::Revision) {
+        let subscribers: Vec<_> = self
+            .subscribers
+            .lock()
+            .expect("session subscribers mutex poisoned")
+            .values()
+            .cloned()
+            .collect();
+        let event = DaemonEvent::RenderReady(RenderReadyEvent {
+            session_id: self.id,
+            revision,
+        });
+        for subscriber in subscribers {
+            if !subscriber.render_ready {
+                continue;
+            }
+            let _ = subscriber.sink.push(event.clone());
         }
     }
 }
@@ -846,6 +993,12 @@ pub fn default_socket_path() -> PathBuf {
 }
 
 fn handle_connection(stream: UnixStream, manager: SessionManager, connection_id: u64) {
+    if stream
+        .set_write_timeout(Some(CLIENT_WRITE_TIMEOUT))
+        .is_err()
+    {
+        return;
+    }
     let mut reader = match stream.try_clone() {
         Ok(reader) => reader,
         Err(_) => return,
@@ -889,7 +1042,8 @@ fn handle_connection(stream: UnixStream, manager: SessionManager, connection_id:
             return;
         }
     };
-    if hello.protocol_minor > PROTOCOL_MINOR || hello.minimum_daemon_minor > PROTOCOL_MINOR {
+    let negotiated_minor = hello.protocol_minor.min(PROTOCOL_MINOR);
+    if hello.minimum_daemon_minor > negotiated_minor {
         let _ = send_error(
             &writer,
             first.header.request_id,
@@ -900,10 +1054,14 @@ fn handle_connection(stream: UnixStream, manager: SessionManager, connection_id:
     }
 
     let daemon_hello = DaemonHello {
-        protocol_minor: PROTOCOL_MINOR,
+        protocol_minor: negotiated_minor,
         daemon_version: DAEMON_VERSION.to_owned(),
         minimum_client_minor: MIN_PROTOCOL_MINOR,
-        capabilities: CAPABILITIES_V1,
+        capabilities: if negotiated_minor >= PROTOCOL_MINOR {
+            hello.capabilities & CAPABILITIES_V2
+        } else {
+            hello.capabilities & CAPABILITIES_V1
+        },
     };
     if send_message(
         &writer,
@@ -916,11 +1074,19 @@ fn handle_connection(stream: UnixStream, manager: SessionManager, connection_id:
         return;
     }
 
-    let (event_sender, event_receiver) = mpsc::channel();
+    let event_sink = Arc::new(DaemonEventSink::new());
+    let render_ready_supported = negotiated_minor >= PROTOCOL_MINOR
+        && daemon_hello.capabilities & terminal_ipc::CAP_RENDER_READY_EVENTS_V1 != 0;
     let event_writer = Arc::clone(&writer);
-    let _event_thread = thread::Builder::new()
+    let event_sink_for_writer = Arc::clone(&event_sink);
+    let event_thread = thread::Builder::new()
         .name(format!("termstead-client-events-{connection_id}"))
-        .spawn(move || event_writer_loop(event_writer, event_receiver));
+        .spawn(move || event_writer_loop(event_writer, event_sink_for_writer));
+
+    let event_thread = match event_thread {
+        Ok(thread) => thread,
+        Err(_) => return,
+    };
 
     while let Ok(frame) = read_frame(&mut reader) {
         if frame.header.request_id == 0 {
@@ -944,7 +1110,14 @@ fn handle_connection(stream: UnixStream, manager: SessionManager, connection_id:
                 continue;
             }
         };
-        let response = dispatch_request(kind, &frame.body, &manager, connection_id, &event_sender);
+        let response = dispatch_request(
+            kind,
+            &frame.body,
+            &manager,
+            connection_id,
+            &event_sink,
+            render_ready_supported,
+        );
         match response {
             Ok(response) => {
                 if send_prepared_response(&writer, frame.header.request_id, response).is_err() {
@@ -961,6 +1134,8 @@ fn handle_connection(stream: UnixStream, manager: SessionManager, connection_id:
     }
 
     manager.detach_connection(connection_id);
+    event_sink.close();
+    let _ = event_thread.join();
 }
 
 fn dispatch_request(
@@ -968,7 +1143,8 @@ fn dispatch_request(
     body: &[u8],
     manager: &SessionManager,
     connection_id: u64,
-    events: &Sender<DaemonEvent>,
+    events: &Arc<DaemonEventSink>,
+    render_ready_supported: bool,
 ) -> Result<PreparedResponse, RequestError> {
     match kind {
         MessageKind::CreateSessionRequest => {
@@ -996,8 +1172,12 @@ fn dispatch_request(
         MessageKind::AttachSessionRequest => {
             let request: AttachSessionRequest = decode_request(body)?;
             let session = manager.get(request.session_id)?;
-            let response =
-                session.attach(connection_id, manager.next_attachment_id(), events.clone())?;
+            let response = session.attach(
+                connection_id,
+                manager.next_attachment_id(),
+                events.clone(),
+                render_ready_supported,
+            )?;
             prepared_response(MessageKind::AttachSessionResponse, &response)
         }
         MessageKind::DetachSessionRequest => {
@@ -1094,7 +1274,8 @@ fn dispatch_request(
         | MessageKind::ChildExitedEvent
         | MessageKind::TitleChangedEvent
         | MessageKind::BellEvent
-        | MessageKind::RenderDeltaEvent => Err(RequestError::new(
+        | MessageKind::RenderDeltaEvent
+        | MessageKind::RenderReadyEvent => Err(RequestError::new(
             ErrorCode::BadRequest,
             "message kind is not a client request",
         )),
@@ -1156,8 +1337,8 @@ fn send_error(
     )
 }
 
-fn event_writer_loop(writer: Arc<Mutex<UnixStream>>, receiver: Receiver<DaemonEvent>) {
-    for event in receiver {
+fn event_writer_loop(writer: Arc<Mutex<UnixStream>>, events: Arc<DaemonEventSink>) {
+    while let Some(event) = events.pop() {
         let result = match event {
             DaemonEvent::ChildExited(body) => {
                 send_message(&writer, MessageKind::ChildExitedEvent, 0, &body)
@@ -1166,17 +1347,27 @@ fn event_writer_loop(writer: Arc<Mutex<UnixStream>>, receiver: Receiver<DaemonEv
                 send_message(&writer, MessageKind::TitleChangedEvent, 0, &body)
             }
             DaemonEvent::Bell(body) => send_message(&writer, MessageKind::BellEvent, 0, &body),
+            DaemonEvent::RenderReady(body) => {
+                send_message(&writer, MessageKind::RenderReadyEvent, 0, &body)
+            }
         };
         if result.is_err() {
+            events.close();
             break;
         }
     }
+    let _ = writer
+        .lock()
+        .expect("client writer mutex poisoned")
+        .shutdown(std::net::Shutdown::Both);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use terminal_core::{AttachmentId, CursorWire, GridSize, RenderDelta, Revision, SessionId};
+    use terminal_core::{
+        AttachmentId, CursorWire, GridSize, RenderDelta, RenderReadyEvent, Revision, SessionId,
+    };
 
     fn state_with_two_attachments() -> AccessState {
         let mut attachments = HashMap::new();
@@ -1340,5 +1531,72 @@ mod tests {
                 current_revision: Revision(44)
             } if deltas.is_empty()
         ));
+    }
+
+    #[test]
+    fn render_ready_sink_coalesces_only_same_session_to_latest_revision() {
+        let sink = DaemonEventSink::new();
+        let first = SessionId([1; 16]);
+        let second = SessionId([2; 16]);
+        sink.push(DaemonEvent::RenderReady(RenderReadyEvent {
+            session_id: first,
+            revision: Revision(2),
+        }))
+        .unwrap();
+        sink.push(DaemonEvent::RenderReady(RenderReadyEvent {
+            session_id: first,
+            revision: Revision(5),
+        }))
+        .unwrap();
+        sink.push(DaemonEvent::RenderReady(RenderReadyEvent {
+            session_id: first,
+            revision: Revision(3),
+        }))
+        .unwrap();
+        sink.push(DaemonEvent::RenderReady(RenderReadyEvent {
+            session_id: second,
+            revision: Revision(4),
+        }))
+        .unwrap();
+
+        let mut revisions = Vec::new();
+        for _ in 0..2 {
+            match sink.pop().expect("render-ready event is queued") {
+                DaemonEvent::RenderReady(event) => {
+                    revisions.push((event.session_id, event.revision))
+                }
+                _ => panic!("unexpected ordered event"),
+            }
+        }
+        assert!(revisions.contains(&(first, Revision(5))));
+        assert!(revisions.contains(&(second, Revision(4))));
+    }
+
+    #[test]
+    fn render_ready_sink_fails_closed_without_evicting_another_session() {
+        let sink = DaemonEventSink::new();
+        for index in 0..MAX_RENDER_READY_SESSIONS {
+            sink.push(DaemonEvent::RenderReady(RenderReadyEvent {
+                session_id: SessionId([index as u8; 16]),
+                revision: Revision(index as u64),
+            }))
+            .unwrap();
+        }
+        let extra = SessionId([0xff; 16]);
+        assert!(
+            sink.push(DaemonEvent::RenderReady(RenderReadyEvent {
+                session_id: extra,
+                revision: Revision(100),
+            }))
+            .is_err()
+        );
+        let state = sink.state.lock().unwrap();
+        assert!(state.closed);
+        assert!(
+            state
+                .render_ready_by_session
+                .contains_key(&SessionId([0; 16]))
+        );
+        assert!(!state.render_ready_by_session.contains_key(&extra));
     }
 }
