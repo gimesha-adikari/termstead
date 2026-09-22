@@ -32,6 +32,7 @@ use termstead_terminal_render::{
     key_input_from_sample,
 };
 
+mod commands;
 mod session_hub;
 mod shell;
 

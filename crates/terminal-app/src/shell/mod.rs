@@ -25,12 +25,14 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let session_id = snapshot.session_id;
+        let title = snapshot.title.clone();
         let terminal = cx.new(|cx| {
             TermsteadView::new(snapshot, worker, args, benchmark, started, window, cx)
                 .expect("validated initial terminal snapshot")
         });
         Self {
-            workspace: WorkspaceState::new_single_with_pane(pane_id),
+            workspace: WorkspaceState::new_single_with_pane(pane_id, session_id, title),
             terminal,
         }
     }
