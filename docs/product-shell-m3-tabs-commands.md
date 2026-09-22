@@ -90,7 +90,8 @@ The focused terminal-app library suite passes with 40 tests, including 8 shell
 model tests, 5 command-router tests, and 10 SessionHub tests. The renderer,
 input, IPC, daemon, and exact production clipboard-reader suites pass with 21,
 13, 21, 10, and 8 tests respectively. Both normal and serialized workspace
-runs pass with 119 substantive tests and no failures.
+runs pass with 153 substantive tests and no failures; the 8 clipboard-reader
+tests are a separately feature-gated integration suite.
 
 The real Wayland release smoke reached negotiated protocol minor 2/event mode,
 startup, initial snapshot, authoritative delta application, resize, and
