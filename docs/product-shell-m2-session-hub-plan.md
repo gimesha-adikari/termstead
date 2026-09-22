@@ -4,7 +4,7 @@ This plan executes `docs/product-shell-m2-session-hub-spec.md` on branch
 `product-shell-m2-session-hub`. It begins at clean main
 `b18b5d678af449b32696715363b95407ce4f54dc` and stops before Milestone 3.
 
-## Phase 0 — source and baseline capture
+## Phase 0 — source, prerequisite, and baseline capture
 
 1. Record branch, HEAD, status, disk space, and the exact current protocol
    constants.
@@ -12,6 +12,10 @@ This plan executes `docs/product-shell-m2-session-hub-spec.md` on branch
    terminal-app, renderer, input, and the existing clipboard reader.
 3. Inspect all current request/event call paths and preserve the existing
    synchronous `Client` contract for `termctl`.
+4. Verify one daemon Unix connection can attach to multiple `SessionId` values
+   and route requests by independent `AttachmentId`/`SessionId` fields. Record
+   `SESSIONHUB MULTIPLEX PREREQUISITE: SUPPORTED` before continuing; stop for
+   architecture review if it is not supported.
 
 ## Phase 1 — protocol payload and negotiation
 
@@ -22,8 +26,9 @@ This plan executes `docs/product-shell-m2-session-hub-spec.md` on branch
 4. Keep `RenderDeltaEvent` kind `53` unchanged.
 5. Separate legacy capability advertisement from current event-capable
    advertisement.
-6. Implement negotiated-minor masking and one-step legacy downgrade where
-   required by the existing compatibility contract.
+6. Implement negotiated-minor masking and the one bounded legacy downgrade
+   required by the current daemon's explicit newer-minor rejection. Do not add
+   a runtime retry loop.
 7. Add round-trip and mixed-minor tests before transport changes.
 
 ## Phase 2 — multiplexed terminal IPC
@@ -31,26 +36,33 @@ This plan executes `docs/product-shell-m2-session-hub-spec.md` on branch
 1. Add `terminal-ipc/src/transport.rs` with `MultiplexedClient`.
 2. Implement handshake-before-reader startup, then one reader thread for the
    lifetime of the connection.
-3. Implement the bounded pending map and request-ID allocator, including wrap
-   and active-ID tests.
-4. Serialize writes through the existing Unix stream without adding a writer
-   thread.
-5. Implement response routing, stale response handling, timeout removal, and
+3. Implement the bounded pending map and nonblocking `submit` API. Request
+   completions go into a bounded transport inbox; the caller never waits on a
+   response receiver.
+4. Implement monotonically increasing request IDs with zero skipped and
+   fail-closed `RequestIdExhausted` at wrap; never reuse an ID on one
+   connection.
+5. Serialize writes through the existing Unix stream without adding a writer
+   thread; preserve a finite write timeout and roll back pending registration
+   on failure.
+6. Implement response routing, stale response handling, timeout removal, and
    disconnect failure.
-6. Implement the bounded event inbox with per-session render-ready coalescing
-   and overflow-to-disconnect behavior.
-7. Add deterministic fake-server tests for out-of-order responses, interleaved
-   events, blocked-reader shutdown, and pending-request cleanup.
+7. Implement separate bounded response, same-session render-ready, and ordered
+   non-render event state; overflow closes rather than evicts another session's
+   wake.
+8. Add deterministic fake-server tests for out-of-order responses, interleaved
+   events, blocked-reader shutdown, pending-request cleanup, delayed writes,
+   ID exhaustion, and unique-session saturation.
 
 ## Phase 3 — daemon event production and backpressure
 
 1. Track negotiated render-ready capability on each connection.
 2. Make session subscribers capability-aware and attachment-aware.
 3. Emit render-ready only after `record_render_delta` commits a new revision.
-4. Replace the unbounded event channel with a bounded queue/condition-variable
-   sink that coalesces render-ready revisions and fails closed on unsafe
-   overflow.
-5. Preserve child-exit/title/bell payloads and ordering.
+4. Replace the unbounded event channel with separate bounded ordered-event and
+   same-session render-ready state that fails closed on unsafe overflow.
+5. Preserve child-exit/title/bell payloads and their FIFO ordering; do not
+   promise strict cross-type ordering against coalesced render-ready wakes.
 6. Remove subscribers during explicit detach and connection teardown.
 7. Add daemon tests for recipients, no-capability peers, unrelated sessions,
    bursts, slow consumers, and disconnect cleanup.
@@ -61,16 +73,23 @@ This plan executes `docs/product-shell-m2-session-hub-spec.md` on branch
 2. Move connection/attach/acquire/snapshot setup into the one process-wide
    SessionHub command thread.
 3. Add `SessionId ↔ PaneId` binding records and duplicate-binding rejection.
-4. Route all terminal commands through the bounded SessionHub command queue.
-5. Implement one synchronization request per session and newest-desired-revision
+4. Route all terminal commands through the bounded SessionHub command/event
+   queue.
+5. Implement a unified wait-driven loop for app commands, transport wake,
+   response completions, daemon events, shutdown, and the optional legacy
+   deadline. Never synchronously wait for a response on the command thread.
+6. Implement one synchronization request per session and newest-desired-revision
    coalescing.
-6. Implement initial snapshot/event, in-flight event, stale event, journal gap,
-   child-exit, and disconnect semantics.
-7. Return updates tagged with stable session/pane identity; do not move
+7. Implement initial snapshot/event, in-flight event, stale event, journal gap,
+   child-exit, detach/rebind generation, and disconnect semantics.
+8. Return updates tagged with stable session/pane identity; do not move
    TerminalModel or TerminalRenderer into the hub.
-8. Add a process-wide fallback poller only when render-ready capability is
-   absent. Keep it disabled and measurable in current/current mode.
-9. Add SessionHub tests, using the real multiplexed transport where practical.
+9. Add one process-wide deadline-aware fallback scheduler only when render-ready
+   capability is absent. Keep it disabled and measurable in current/current
+   mode.
+10. Add SessionHub tests, using the real multiplexed transport where practical.
+    Include delayed-response responsiveness and two-session routing over one
+    connection.
 
 ## Phase 5 — GPUI event bridge
 
@@ -78,8 +97,8 @@ This plan executes `docs/product-shell-m2-session-hub-spec.md` on branch
    binding handle while keeping the existing `TermsteadView` entity.
 2. Split `TermsteadView::pump` into authoritative update application and local
    one-shot work.
-3. Start one awaitable GPUI bridge that receives bounded SessionHub updates and
-   updates the existing terminal entity.
+3. Start one awaitable GPUI wake bridge that takes bounded per-binding update
+   slots and updates the existing terminal entity.
 4. Remove the fixed-rate receiver drain and normal `RequestDeltas` loop.
 5. Preserve startup focus, input/IME/mouse/clipboard/resize behavior, and
    daemon-authoritative `PasteRequest`.
@@ -98,12 +117,24 @@ This plan executes `docs/product-shell-m2-session-hub-spec.md` on branch
 3. Build Wayland-only, X11-only, and dual-feature release artifacts.
 4. Run the real Wayland smoke: startup, output, resize, clipboard, shutdown,
    session survival, and reconnect.
-5. Run event-mode live output and verify idle polling is zero.
+5. Run event-mode live output and verify idle polling and legacy ticks are
+   zero.
 6. Run fixed-thread/one-connection evidence and shutdown/disconnect checks.
 7. Run the filtered resource confirmation against the intended Wayland-only
    artifact. Record CPU, RSS, startup, threads, tasks, delta requests,
    reschedules, retries, paints, and row rebuilds.
 8. Inspect the full diff for Milestone 3 leakage and critical-subsystem drift.
+
+Required deterministic stress cases in Phase 6:
+
+- delayed `RequestDeltas`/`Snapshot` response while input or resize commands
+  continue to execute;
+- one unacknowledged UI update while many newer render-ready revisions arrive;
+- distinct-session render-ready inbox saturation, which must disconnect rather
+  than evict another session's final wake;
+- same-session burst coalescing to one highest-revision wake;
+- request-ID exhaustion at `u64::MAX` with no reuse;
+- blocked-reader shutdown and all-pending completion failure.
 
 ## Phase 7 — focused commits and stop state
 
