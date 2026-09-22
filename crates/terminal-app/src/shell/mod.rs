@@ -9,7 +9,10 @@ use gpui::{
 };
 use terminal_core::{FullSnapshot, SessionId};
 
-use super::{AppArgs, BenchmarkConfig, TermsteadView, WorkerCommand, WorkerHandle, WorkerUpdate};
+use super::{
+    AppArgs, BenchmarkConfig, TabAcceptanceAction, TabAcceptanceMetrics, TermsteadView,
+    WorkerCommand, WorkerHandle, WorkerUpdate,
+};
 use crate::commands::{AppCommand, CommandAvailability, CommandRouter, KeySample, ModifierSet};
 use model::{PaneId, TabId, TabState, WorkspaceState};
 
@@ -287,6 +290,92 @@ impl WindowShell {
                         .update(cx, |view, cx| view.paste_clipboard(window, cx));
                 }
             }
+        }
+    }
+
+    pub(crate) fn run_acceptance_action(
+        &mut self,
+        action: &TabAcceptanceAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            TabAcceptanceAction::NewTab => {
+                self.dispatch_command(AppCommand::NewTab, None, window, cx);
+            }
+            TabAcceptanceAction::NextTab => {
+                self.dispatch_command(AppCommand::NextTab, None, window, cx);
+            }
+            TabAcceptanceAction::PreviousTab => {
+                self.dispatch_command(AppCommand::PreviousTab, None, window, cx);
+            }
+            TabAcceptanceAction::CloseActive => {
+                self.dispatch_command(AppCommand::CloseTab, None, window, cx);
+            }
+            TabAcceptanceAction::CloseIndex(index) => {
+                let tab_id = self.workspace.tab_ids().get(*index).copied();
+                self.dispatch_command(AppCommand::CloseTab, tab_id, window, cx);
+            }
+            TabAcceptanceAction::Send { index, text } => {
+                if let Some(tab) = self.workspace.tabs.get(*index) {
+                    let _ = self
+                        .worker
+                        .send(tab.pane_id(), WorkerCommand::Text(text.clone()));
+                }
+            }
+            TabAcceptanceAction::Wait(_)
+            | TabAcceptanceAction::Dump(_)
+            | TabAcceptanceAction::Exit => {}
+        }
+        eprintln!("TERMSTEAD_TAB_ACTION action={action:?}");
+    }
+
+    pub(crate) fn acceptance_dump(&self, label: &str, cx: &mut Context<Self>) {
+        eprintln!(
+            "TERMSTEAD_TAB_STATE label={label} tabs={} active_tab={:?} pending_tabs={} runtimes={}",
+            self.workspace.tabs.len(),
+            self.workspace.active_tab_id(),
+            self.pending_tabs.len(),
+            self.runtimes.len(),
+        );
+        for (index, tab) in self.workspace.tabs.iter().enumerate() {
+            let Some(runtime) = self.runtimes.get(&tab.id()) else {
+                eprintln!(
+                    "TERMSTEAD_TAB index={index} tab_id={:?} pane_id={:?} session={} runtime=missing",
+                    tab.id(),
+                    tab.pane_id(),
+                    tab.session_id(),
+                );
+                continue;
+            };
+            let view_state = runtime
+                .terminal
+                .read_with(cx, |view, _| view.acceptance_state());
+            let (visible, revision, size) = view_state;
+            let metrics: TabAcceptanceMetrics =
+                self.benchmark.counters.pane_snapshot(runtime.pane_id);
+            eprintln!(
+                "TERMSTEAD_TAB index={index} tab_id={:?} pane_id={:?} session={} title={:?} visible={} revision={} columns={} rows={} paints={} row_rebuilds={} model_updates={} cursor_invalidations={} snapshot_requests={} delta_requests={} delta_responses={} snapshot_applications={} delta_applications={} ui_notifications={} ui_wakes={}",
+                tab.id(),
+                runtime.pane_id,
+                runtime.session_id,
+                tab.title(),
+                visible,
+                revision.0,
+                size.columns,
+                size.rows,
+                metrics.terminal_canvas_paints,
+                metrics.row_cache_rebuilds,
+                metrics.model_updates,
+                metrics.cursor_only_invalidations,
+                metrics.snapshot_requests,
+                metrics.ipc_delta_requests,
+                metrics.ipc_delta_responses,
+                metrics.snapshot_applications,
+                metrics.delta_applications,
+                metrics.ipc_ui_notifications,
+                metrics.ui_pump_wakes,
+            );
         }
     }
 

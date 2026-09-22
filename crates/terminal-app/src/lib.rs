@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::ffi::OsStr;
 use std::ops::Range;
@@ -93,7 +93,8 @@ impl BenchmarkConfig {
             || args.benchmark_disable_cursor_blink
             || args.benchmark_force_cursor_blink
             || args.benchmark_measure_after_ms.is_some()
-            || args.benchmark_rapid_resize;
+            || args.benchmark_rapid_resize
+            || args.benchmark_tab_script.is_some();
         Ok(Self {
             mode,
             sync_enabled: !args.benchmark_disable_sync && mode != BenchmarkMode::StaticTerminal,
@@ -131,10 +132,12 @@ struct BenchmarkCounterState {
     snapshot_applications: AtomicU64,
     delta_applications: AtomicU64,
     ipc_delta_requests: AtomicU64,
+    snapshot_requests: AtomicU64,
     ipc_delta_responses: AtomicU64,
     ipc_ui_notifications: AtomicU64,
     ui_pump_wakes: AtomicU64,
     legacy_polling_ticks: AtomicU64,
+    per_pane: Mutex<HashMap<PaneId, BenchmarkCounterSnapshot>>,
     measurement_baseline: Mutex<Option<BenchmarkCounterSnapshot>>,
     measurement_started_at: Mutex<Option<Instant>>,
 }
@@ -150,6 +153,7 @@ struct BenchmarkCounterSnapshot {
     snapshot_applications: u64,
     delta_applications: u64,
     ipc_delta_requests: u64,
+    snapshot_requests: u64,
     ipc_delta_responses: u64,
     ipc_ui_notifications: u64,
     ui_pump_wakes: u64,
@@ -182,6 +186,9 @@ impl BenchmarkCounterSnapshot {
             ipc_delta_requests: self
                 .ipc_delta_requests
                 .saturating_sub(baseline.ipc_delta_requests),
+            snapshot_requests: self
+                .snapshot_requests
+                .saturating_sub(baseline.snapshot_requests),
             ipc_delta_responses: self
                 .ipc_delta_responses
                 .saturating_sub(baseline.ipc_delta_responses),
@@ -197,15 +204,80 @@ impl BenchmarkCounterSnapshot {
 }
 
 #[derive(Clone, Debug, Default)]
-struct BenchmarkCounters(Option<Arc<BenchmarkCounterState>>);
+struct BenchmarkCounters {
+    state: Option<Arc<BenchmarkCounterState>>,
+    pane_id: Option<PaneId>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct TabAcceptanceMetrics {
+    pub(crate) terminal_canvas_paints: u64,
+    pub(crate) row_cache_rebuilds: u64,
+    pub(crate) model_updates: u64,
+    pub(crate) cursor_only_invalidations: u64,
+    pub(crate) snapshot_applications: u64,
+    pub(crate) delta_applications: u64,
+    pub(crate) ipc_delta_requests: u64,
+    pub(crate) snapshot_requests: u64,
+    pub(crate) ipc_delta_responses: u64,
+    pub(crate) ipc_ui_notifications: u64,
+    pub(crate) ui_pump_wakes: u64,
+}
 
 impl BenchmarkCounters {
     fn enabled() -> Self {
-        Self(Some(Arc::new(BenchmarkCounterState::default())))
+        Self {
+            state: Some(Arc::new(BenchmarkCounterState::default())),
+            pane_id: None,
+        }
     }
 
     fn is_enabled(&self) -> bool {
-        self.0.is_some()
+        self.state.is_some()
+    }
+
+    fn for_pane(&self, pane_id: PaneId) -> Self {
+        Self {
+            state: self.state.clone(),
+            pane_id: Some(pane_id),
+        }
+    }
+
+    pub(crate) fn pane_snapshot(&self, pane_id: PaneId) -> TabAcceptanceMetrics {
+        let Some(state) = &self.state else {
+            return TabAcceptanceMetrics::default();
+        };
+        let snapshot = state
+            .per_pane
+            .lock()
+            .expect("benchmark per-pane counters mutex poisoned")
+            .get(&pane_id)
+            .copied()
+            .unwrap_or_default();
+        TabAcceptanceMetrics {
+            terminal_canvas_paints: snapshot.terminal_canvas_paints,
+            row_cache_rebuilds: snapshot.row_cache_rebuilds,
+            model_updates: snapshot.model_updates,
+            cursor_only_invalidations: snapshot.cursor_only_invalidations,
+            snapshot_applications: snapshot.snapshot_applications,
+            delta_applications: snapshot.delta_applications,
+            ipc_delta_requests: snapshot.ipc_delta_requests,
+            snapshot_requests: snapshot.snapshot_requests,
+            ipc_delta_responses: snapshot.ipc_delta_responses,
+            ipc_ui_notifications: snapshot.ipc_ui_notifications,
+            ui_pump_wakes: snapshot.ui_pump_wakes,
+        }
+    }
+
+    fn update_pane(&self, update: impl FnOnce(&mut BenchmarkCounterSnapshot)) {
+        let (Some(state), Some(pane_id)) = (&self.state, self.pane_id) else {
+            return;
+        };
+        let mut per_pane = state
+            .per_pane
+            .lock()
+            .expect("benchmark per-pane counters mutex poisoned");
+        update(per_pane.entry(pane_id).or_default());
     }
 
     fn inc(&self, counter: &AtomicU64) {
@@ -217,85 +289,102 @@ impl BenchmarkCounters {
     }
 
     fn terminal_canvas_paint(&self) {
-        if let Some(state) = &self.0 {
+        if let Some(state) = &self.state {
             self.inc(&state.terminal_canvas_paints);
+            self.update_pane(|snapshot| snapshot.terminal_canvas_paints += 1);
         }
     }
 
     fn window_paint(&self) {
-        if let Some(state) = &self.0 {
+        if let Some(state) = &self.state {
             self.inc(&state.window_paints);
         }
     }
 
     fn model_update(&self) {
-        if let Some(state) = &self.0 {
+        if let Some(state) = &self.state {
             self.inc(&state.model_updates);
+            self.update_pane(|snapshot| snapshot.model_updates += 1);
         }
     }
 
     fn row_cache_rebuilds(&self, rows: usize) {
-        if let Some(state) = &self.0 {
+        if let Some(state) = &self.state {
             self.add(&state.row_cache_rebuilds, rows as u64);
+            self.update_pane(|snapshot| snapshot.row_cache_rebuilds += rows as u64);
         }
     }
 
     fn cursor_only_invalidation(&self) {
-        if let Some(state) = &self.0 {
+        if let Some(state) = &self.state {
             self.inc(&state.cursor_only_invalidations);
+            self.update_pane(|snapshot| snapshot.cursor_only_invalidations += 1);
         }
     }
 
     fn window_invalidation(&self) {
-        if let Some(state) = &self.0 {
+        if let Some(state) = &self.state {
             self.inc(&state.window_invalidations);
         }
     }
 
     fn snapshot_application(&self) {
-        if let Some(state) = &self.0 {
+        if let Some(state) = &self.state {
             self.inc(&state.snapshot_applications);
+            self.update_pane(|snapshot| snapshot.snapshot_applications += 1);
         }
     }
 
     fn delta_application(&self) {
-        if let Some(state) = &self.0 {
+        if let Some(state) = &self.state {
             self.inc(&state.delta_applications);
+            self.update_pane(|snapshot| snapshot.delta_applications += 1);
         }
     }
 
     fn ipc_delta_request(&self) {
-        if let Some(state) = &self.0 {
+        if let Some(state) = &self.state {
             self.inc(&state.ipc_delta_requests);
+            self.update_pane(|snapshot| snapshot.ipc_delta_requests += 1);
+        }
+    }
+
+    fn snapshot_request(&self) {
+        if let Some(state) = &self.state {
+            self.inc(&state.snapshot_requests);
+            self.update_pane(|snapshot| snapshot.snapshot_requests += 1);
         }
     }
 
     fn ipc_delta_response(&self) {
-        if let Some(state) = &self.0 {
+        if let Some(state) = &self.state {
             self.inc(&state.ipc_delta_responses);
+            self.update_pane(|snapshot| snapshot.ipc_delta_responses += 1);
         }
     }
 
     fn ipc_ui_notification(&self) {
-        if let Some(state) = &self.0 {
+        if let Some(state) = &self.state {
             self.inc(&state.ipc_ui_notifications);
+            self.update_pane(|snapshot| snapshot.ipc_ui_notifications += 1);
         }
     }
 
     fn ui_pump_wake(&self) {
-        if let Some(state) = &self.0 {
+        if let Some(state) = &self.state {
             self.inc(&state.ui_pump_wakes);
+            self.update_pane(|snapshot| snapshot.ui_pump_wakes += 1);
         }
     }
 
     fn legacy_polling_tick(&self) {
-        if let Some(state) = &self.0 {
+        if let Some(state) = &self.state {
             self.inc(&state.legacy_polling_ticks);
         }
     }
 
     fn begin_measurement(&self) {
-        let Some(state) = &self.0 else {
+        let Some(state) = &self.state else {
             return;
         };
         let snapshot = state.snapshot();
@@ -311,7 +400,7 @@ impl BenchmarkCounters {
     }
 
     fn print_report(&self, scenario: &str, elapsed: Duration) {
-        let Some(state) = &self.0 else {
+        let Some(state) = &self.state else {
             return;
         };
         let baseline = state
@@ -336,7 +425,7 @@ impl BenchmarkCounters {
             .unwrap_or(elapsed);
         let seconds = measured_elapsed.as_secs_f64().max(f64::EPSILON);
         eprintln!(
-            "TERMSTEAD_BENCHMARK_METRICS scope={scope} scenario={scenario} elapsed_s={seconds:.3} terminal_canvas_paints={} window_paints={} model_updates={} row_cache_rebuilds={} cursor_only_invalidations={} window_invalidations={} snapshot_applications={} delta_applications={} ipc_delta_requests={} ipc_delta_responses={} ipc_ui_notifications={} ui_pump_wakes={} legacy_polling_ticks={} terminal_canvas_paints_per_s={:.3} row_cache_rebuilds_per_s={:.3} model_updates_per_s={:.3} ipc_delta_requests_per_s={:.3} ipc_delta_responses_per_s={:.3}",
+            "TERMSTEAD_BENCHMARK_METRICS scope={scope} scenario={scenario} elapsed_s={seconds:.3} terminal_canvas_paints={} window_paints={} model_updates={} row_cache_rebuilds={} cursor_only_invalidations={} window_invalidations={} snapshot_applications={} delta_applications={} ipc_delta_requests={} snapshot_requests={} ipc_delta_responses={} ipc_ui_notifications={} ui_pump_wakes={} legacy_polling_ticks={} terminal_canvas_paints_per_s={:.3} row_cache_rebuilds_per_s={:.3} model_updates_per_s={:.3} ipc_delta_requests_per_s={:.3} ipc_delta_responses_per_s={:.3}",
             values.terminal_canvas_paints,
             values.window_paints,
             values.model_updates,
@@ -346,6 +435,7 @@ impl BenchmarkCounters {
             values.snapshot_applications,
             values.delta_applications,
             values.ipc_delta_requests,
+            values.snapshot_requests,
             values.ipc_delta_responses,
             values.ipc_ui_notifications,
             values.ui_pump_wakes,
@@ -371,6 +461,7 @@ impl BenchmarkCounterState {
             snapshot_applications: self.snapshot_applications.load(Ordering::Relaxed),
             delta_applications: self.delta_applications.load(Ordering::Relaxed),
             ipc_delta_requests: self.ipc_delta_requests.load(Ordering::Relaxed),
+            snapshot_requests: self.snapshot_requests.load(Ordering::Relaxed),
             ipc_delta_responses: self.ipc_delta_responses.load(Ordering::Relaxed),
             ipc_ui_notifications: self.ipc_ui_notifications.load(Ordering::Relaxed),
             ui_pump_wakes: self.ui_pump_wakes.load(Ordering::Relaxed),
@@ -460,6 +551,79 @@ pub struct AppArgs {
     /// Delay between benchmark-only repeated external paste requests.
     #[arg(long, hide = true, default_value_t = 50)]
     pub benchmark_clipboard_paste_interval_ms: u64,
+    /// Acceptance-only finite AppCommand script for real multi-tab validation.
+    #[arg(long, hide = true, value_name = "ACTIONS")]
+    pub benchmark_tab_script: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum TabAcceptanceAction {
+    NewTab,
+    NextTab,
+    PreviousTab,
+    CloseActive,
+    CloseIndex(usize),
+    Send { index: usize, text: String },
+    Wait(Duration),
+    Dump(String),
+    Exit,
+}
+
+pub(crate) fn parse_tab_acceptance_script(
+    script: &str,
+) -> Result<Vec<TabAcceptanceAction>, String> {
+    script
+        .split(',')
+        .filter(|action| !action.trim().is_empty())
+        .map(|raw| {
+            let action = raw.trim();
+            match action {
+                "new" => Ok(TabAcceptanceAction::NewTab),
+                "next" => Ok(TabAcceptanceAction::NextTab),
+                "prev" | "previous" => Ok(TabAcceptanceAction::PreviousTab),
+                "close" => Ok(TabAcceptanceAction::CloseActive),
+                "exit" => Ok(TabAcceptanceAction::Exit),
+                _ if action == "dump" => Ok(TabAcceptanceAction::Dump("state".to_owned())),
+                _ if action.starts_with("wait:") => action[5..]
+                    .parse::<u64>()
+                    .map(|millis| TabAcceptanceAction::Wait(Duration::from_millis(millis)))
+                    .map_err(|_| format!("invalid tab acceptance wait action: {action:?}")),
+                _ if action.starts_with("dump:") => {
+                    let label = action[5..].trim();
+                    if label.is_empty() {
+                        Err(format!("empty tab acceptance dump label: {action:?}"))
+                    } else {
+                        Ok(TabAcceptanceAction::Dump(label.to_owned()))
+                    }
+                }
+                _ if action.starts_with("close:") => action[6..]
+                    .parse::<usize>()
+                    .map(TabAcceptanceAction::CloseIndex)
+                    .map_err(|_| format!("invalid tab acceptance close action: {action:?}")),
+                _ if action.starts_with("send:") => {
+                    let mut parts = action.splitn(3, ':');
+                    let _ = parts.next();
+                    let index = parts
+                        .next()
+                        .ok_or_else(|| {
+                            format!("missing tab index in acceptance action: {action:?}")
+                        })?
+                        .parse::<usize>()
+                        .map_err(|_| {
+                            format!("invalid tab index in acceptance action: {action:?}")
+                        })?;
+                    let text = parts
+                        .next()
+                        .ok_or_else(|| format!("missing text in acceptance action: {action:?}"))?;
+                    Ok(TabAcceptanceAction::Send {
+                        index,
+                        text: text.replace("\\n", "\n"),
+                    })
+                }
+                _ => Err(format!("unknown tab acceptance action: {action:?}")),
+            }
+        })
+        .collect()
 }
 
 fn apply_vulkan_policy(args: &AppArgs) -> Result<(), String> {
@@ -692,7 +856,7 @@ impl TermsteadView {
             worker,
             pane_id,
             visible: initially_visible,
-            counters: benchmark.counters,
+            counters: benchmark.counters.for_pane(pane_id),
             cursor_blink_enabled: benchmark.cursor_blink_enabled,
             focus,
             ime: ImeState::default(),
@@ -753,6 +917,10 @@ impl TermsteadView {
             .send(self.pane_id, WorkerCommand::SetVisible(true));
         self.worker.send(self.pane_id, WorkerCommand::Focus(true));
         self.focus.focus(window);
+    }
+
+    pub(crate) fn acceptance_state(&self) -> (bool, Revision, GridSize) {
+        (self.visible, self.model.revision(), self.model.size())
     }
 
     pub(crate) fn deactivate(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
@@ -1612,6 +1780,11 @@ fn benchmark_write_cell(
 /// on the GPUI event thread after the window is created.
 fn run_with_args(args: AppArgs) -> Result<(), String> {
     let benchmark = BenchmarkConfig::from_args(&args)?;
+    let tab_script = args
+        .benchmark_tab_script
+        .as_deref()
+        .map(parse_tab_acceptance_script)
+        .transpose()?;
     if benchmark.mode == BenchmarkMode::EmptyWindow {
         return run_empty_benchmark(&args, benchmark.counters);
     }
@@ -1642,6 +1815,7 @@ fn run_with_args(args: AppArgs) -> Result<(), String> {
     let exit_after = args.exit_after_ms.map(Duration::from_millis);
     let measurement_after = args.benchmark_measure_after_ms.map(Duration::from_millis);
     let measurement_counters = benchmark.counters.clone();
+    let tab_script_for_window = tab_script.clone();
     let mut ui_wake_receiver = worker.take_ui_wake_receiver();
     Application::new().run(move |cx: &mut App| {
         let window_args = args.clone();
@@ -1674,6 +1848,43 @@ fn run_with_args(args: AppArgs) -> Result<(), String> {
                     .read(cx)
                     .active_terminal_entity()
                     .expect("initial shell tab is present");
+                if let Some(actions) = tab_script_for_window {
+                    eprintln!("TERMSTEAD_TAB_SCRIPT scheduled actions={}", actions.len());
+                    let script_shell = shell_entity.clone();
+                    window
+                        .spawn(cx, async move |cx| {
+                            for action in actions {
+                                match &action {
+                                    TabAcceptanceAction::Wait(duration) => {
+                                        Timer::after(*duration).await;
+                                    }
+                                    TabAcceptanceAction::Dump(label) => {
+                                        let label = label.clone();
+                                        let _ = cx.update(|window, cx| {
+                                            script_shell.update(cx, |shell, cx| {
+                                                shell.acceptance_dump(&label, cx);
+                                            });
+                                            let _ = window;
+                                        });
+                                    }
+                                    TabAcceptanceAction::Exit => {
+                                        let _ = cx.update(|_, cx| cx.quit());
+                                        break;
+                                    }
+                                    _ => {
+                                        let _ = cx.update(|window, cx| {
+                                            script_shell.update(cx, |shell, cx| {
+                                                shell.run_acceptance_action(
+                                                    &action, window, cx,
+                                                );
+                                            });
+                                        });
+                                    }
+                                }
+                            }
+                        })
+                        .detach();
+                }
                 if let Some(measure_after) = measurement_after {
                     let measurement_counters = measurement_counters.clone();
                     window
@@ -1973,5 +2184,27 @@ mod tests {
         assert!(!clipboard_completion_is_current(Some(2), 1));
         active_request_id = None;
         assert!(!clipboard_completion_is_current(active_request_id, 2));
+    }
+
+    #[test]
+    fn tab_acceptance_script_is_finite_and_uses_stable_action_types() {
+        let actions = parse_tab_acceptance_script(
+            "new,wait:25,next,send:1:echo marker\\n,close:0,dump:state,exit",
+        )
+        .expect("acceptance script parses");
+
+        assert!(matches!(actions[0], TabAcceptanceAction::NewTab));
+        assert!(matches!(actions[1], TabAcceptanceAction::Wait(_)));
+        assert!(matches!(actions[2], TabAcceptanceAction::NextTab));
+        assert!(matches!(
+            &actions[3],
+            TabAcceptanceAction::Send { index: 1, text } if text == "echo marker\n"
+        ));
+        assert!(matches!(actions[4], TabAcceptanceAction::CloseIndex(0)));
+        assert!(matches!(
+            &actions[5],
+            TabAcceptanceAction::Dump(label) if label == "state"
+        ));
+        assert!(matches!(actions[6], TabAcceptanceAction::Exit));
     }
 }
