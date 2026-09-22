@@ -117,12 +117,13 @@ hidden-tab synchronization policy, bounded update backpressure, and stale
 completion rejection. The finite acceptance script adds real daemon-backed
 multi-tab interaction, rapid switching, hidden-tab reveal, close/recreate, and
 three-/ten-tab resource evidence without claiming physical shortcut injection.
-No pixel-perfect claim is made.
+The live interaction evidence is complete for this gate; the tabs hold remains
+open because the ten-tab total-RSS criterion is not met. No pixel-perfect claim
+is made.
 
 Current result: `PRODUCT SHELL MILESTONE 3: PASS WITH FOLLOW-UPS`.
-The implementation is ready for review, but the product-tabs acceptance hold
-remains open until real multi-tab interaction and hidden-tab reveal are
-performed on the host.
+The implementation is ready for review; the product-tabs acceptance hold is
+open for the measured ten-tab total-RSS miss.
 
 No protocol, daemon, terminal-engine, terminal-input, terminal-render, GPUI,
 Vulkan-policy, or clipboard implementation changes are part of M3.
