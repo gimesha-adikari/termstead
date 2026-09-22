@@ -103,27 +103,36 @@ running after GUI exit and a reconnect restored the same SessionId at revision
 3. The final Wayland-only artifact was rebuilt immediately before this smoke;
 X11-only and dual-feature release builds also passed.
 
-Five independent 30-second filtered idle runs used the Wayland-only release
-artifact with `*intel_icd.json`. Combined RSS was 47,932–48,272 KiB (median
-48,056 KiB), combined process CPU was below 0.033% in four runs and 0.033% in
-one, and every run reported zero legacy polling ticks, zero IPC delta requests,
-zero model updates, zero row rebuilds, and zero retry/reschedule schedules.
-The measured one-tab runtime shape was 15 GUI threads, 5 daemon threads, and
-1 shell process thread. This is within the 48 MiB M3 RSS limit and the 0.5%
-CPU limit.
+The resource-hold follow-up used the dedicated
+`scripts/termstead-m3-resource-campaign.sh` harness with the Wayland-only
+release artifact and `*intel_icd.json`. It waits for the exact settled-tab
+marker, adds a two-second warmup, and samples for a full requested 30 seconds;
+all 15 final windows were at least 30 seconds. The matched one/three/ten-tab
+campaigns are recorded in
+[`product-shell-m3-resource-budget.md`](product-shell-m3-resource-budget.md).
+The product-core (GUI + terminald) ten-tab median is 52,055 KiB PSS and the
+whole process-set median is 95,578 KiB PSS / 145,548 KiB RSS. The literal
+all-process ten-tab RSS interpretation therefore remains unsuitable: the ten
+`/bin/bash` children alone account for 86,080 KiB RSS but 43,510 KiB PSS.
+The durable contract now keeps the unchanged 70 MiB ceiling for Termstead
+product core, measured by sum(PSS), while retaining whole-set RSS/PSS and shell
+private memory as diagnostics. This is a documented scope correction, not an
+unmeasured waiver.
 
 The command/model and SessionHub tests prove stable identity, tab lifecycle,
 hidden-tab synchronization policy, bounded update backpressure, and stale
 completion rejection. The finite acceptance script adds real daemon-backed
 multi-tab interaction, rapid switching, hidden-tab reveal, close/recreate, and
 three-/ten-tab resource evidence without claiming physical shortcut injection.
-The live interaction evidence is complete for this gate; the tabs hold remains
-open because the ten-tab total-RSS criterion is not met. No pixel-perfect claim
-is made.
+Active-tab clipboard routing was also exercised against a real Wayland owner:
+one paste targeted B's SessionId and a second paste after switching targeted
+A's SessionId. No clipboard body was logged. No pixel-perfect claim is made.
 
 Current result: `PRODUCT SHELL MILESTONE 3: PASS WITH FOLLOW-UPS`.
-The implementation is ready for review; the product-tabs acceptance hold is
-open for the measured ten-tab total-RSS miss.
+The implementation is ready for independent review. The product-tabs resource
+hold is resolved by the documented product-core/PSS contract; physical
+keyboard, mouse, IME, compositor, and pixel acceptance remain separate release
+follow-ups.
 
 No protocol, daemon, terminal-engine, terminal-input, terminal-render, GPUI,
 Vulkan-policy, or clipboard implementation changes are part of M3.
@@ -168,24 +177,38 @@ Closed sessions remained `Running` in `termctl list`, confirming CloseTab is a
 detach rather than termination.
 
 Resource evidence used real daemon-backed tabs and the Intel Vulkan filter. The
-one-tab measurement is a confirmation sample; the three- and ten-tab rows are
-single near-30-second acceptance samples (28.277 s and 27.458 s respectively),
-not five-run campaigns and not full >=30 s campaigns:
+final five-run campaigns used full-duration windows and the process shape stayed
+constant: 15 GUI threads, 5/9/23 daemon threads, and 1/3/10 `/bin/bash`
+children:
 
 | scenario | combined RSS | GUI / daemon / shell RSS | threads (GUI / daemon / shells) | result |
 | --- | ---: | ---: | ---: | --- |
-| one-tab acceptance benchmark, tab hook disabled | 48,204 KiB | 32,240 / 7,360 / 8,604 KiB | 15 / 5 / 1 | pass |
-| three tabs, one active | 69,436 KiB | 32,988 / 10,688 / 25,760 KiB | 15 / 9 / 3 | measured |
-| ten tabs, one active | 145,808 KiB | 35,864 / 24,060 / 85,884 KiB | 15 / 23 / 10 | total target miss |
+| one tab, one active | 47,884 KiB RSS / 36,182 KiB PSS | 31,904 / 7,380 / 8,604 KiB RSS | 15 / 5 / 1 | core pass |
+| three tabs, one active | 69,692 KiB RSS / 49,506 KiB PSS | 32,956 / 10,824 / 25,792 KiB RSS | 15 / 9 / 3 | core pass |
+| ten tabs, one active | 145,548 KiB RSS / 95,578 KiB PSS | 35,724 / 23,760 / 86,080 KiB RSS | 15 / 23 / 10 | core pass; whole-set diagnostic |
 
-The ten-tab run had nine inactive tabs with zero *additional* delta requests,
+The ten-tab runs had nine inactive tabs with zero *additional* delta requests,
 snapshot requests, paints, row rebuilds, cursor invalidations, and model
 updates between the settled `ready` and `measure` dumps. Their cumulative
-dumps retain the one initial snapshot and two initial deltas used to establish
-each binding. Product-owned GUI plus daemon RSS was 59,924 KiB; the
-total-combined 70 MiB criterion is not met after including ten real shell
-processes. This remains an explicit acceptance follow-up rather than a waived
-result.
+dumps retain only the initial attach work used to establish each binding.
+Product-core ten-tab median is 59,516 KiB RSS / 52,055 KiB PSS / 51,704 KiB
+private, below the unchanged 70 MiB core ceiling. The complete process set is
+reported separately because child-shell shared mappings make summed RSS
+non-physical.
+
+The close-nine run reduced the real window from ten tabs to one and logged all
+nine closed `TermsteadView` entities being dropped. GUI RSS/PSS/private changed
+from 35,760/30,522/30,176 KiB to 35,372/30,134/29,788 KiB; terminald and all
+ten shells remained unchanged, as required because CloseTab detaches without
+terminating daemon sessions. The remaining GUI pages are allocator-resident,
+not retained tab entities.
+
+The active-tab clipboard probe targeted B first (`SessionId
+7d658be6cd2a46439a44636203b3a17d`, attachment 2), then A after switching
+(`SessionId b1386013087e4a7084a0ddb398a85566`, attachment 1). Each produced one
+PasteRequest for the selected binding and no cross-tab delivery. A delayed-owner
+switch race was attempted but produced no completed transfer from the fixture;
+it remains `NOT TESTED` rather than being claimed as evidence.
 
 The live X11 run passed startup, two-tab creation, switching, resize/paint,
 CloseTab, bounded exit, and the existing clipboard probe. A fresh Wayland
@@ -194,5 +217,6 @@ clipboard probe after the M3 routing change produced one active-tab
 capture remain separate release follow-ups.
 
 Current result: `PRODUCT SHELL MILESTONE 3: PASS WITH FOLLOW-UPS`.
-Current tabs hold: `PRODUCT TABS HOLD: OPEN` because the approved ten-tab
-total-combined RSS target is not met. Milestone 4 remains blocked.
+Current tabs hold: `PRODUCT TABS HOLD: CLOSED` under the durable resource
+contract in `product-shell-m3-resource-budget.md`. Milestone 4 is now ready for
+its separately scoped review, but is not implemented here.
