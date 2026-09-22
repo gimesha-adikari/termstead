@@ -155,6 +155,13 @@ The measured GUI/daemon/shell thread counts were stable at approximately
 `15/5/1`; the new architecture adds one fixed hub thread and one fixed IPC
 reader thread, not per-session workers or pollers.
 
+The only direct async dependency added is the already-locked `futures`
+`0.3.34` channel family. It supplies the bounded GPUI wake-token stream that
+the existing `Window::spawn` bridge awaits; it adds no executor or runtime
+thread. `serde` remains the existing workspace version (`1.0.229`) for the
+transport request types. `Cargo.lock` changed only in the `terminal-app`
+dependency edge list; no new package version or backend feature was added.
+
 ## Issue found and corrected
 
 The first real resize smoke exposed a response-shape mismatch: the hub decoded
