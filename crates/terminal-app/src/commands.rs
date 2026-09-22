@@ -32,21 +32,23 @@ pub struct CommandAvailability {
 pub struct CommandRouter;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum KeyRoute {
-    App(AppCommand),
-    Consumed,
-    Terminal,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RepeatPolicy {
     Never,
     Allowed,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Availability {
+    Always,
+    ActiveTab,
+    MultipleTabs,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CommandMetadata {
     pub label: &'static str,
+    pub shortcut: &'static str,
+    pub availability: Availability,
     pub repeat: RepeatPolicy,
 }
 
@@ -71,7 +73,7 @@ impl CommandRouter {
         )
     }
 
-    fn matching_command(
+    pub(crate) fn matching_command(
         sample: &KeySample,
         availability: CommandAvailability,
     ) -> Option<AppCommand> {
@@ -86,26 +88,26 @@ impl CommandRouter {
                     function,
                 }
         };
-        if exact(true, true, false, false, false) && key == "t" {
-            return Some(AppCommand::NewTab);
-        }
-        if exact(true, true, false, false, false) && key == "w" {
-            return availability.has_active_tab.then_some(AppCommand::CloseTab);
-        }
-        if exact(true, false, false, false, false) && key == "pagedown" {
-            return availability
-                .has_multiple_tabs
-                .then_some(AppCommand::NextTab);
-        }
-        if exact(true, false, false, false, false) && key == "pageup" {
-            return availability
-                .has_multiple_tabs
-                .then_some(AppCommand::PreviousTab);
-        }
-        if exact(true, true, false, false, false) && key == "v" {
-            return availability.has_active_tab.then_some(AppCommand::Paste);
-        }
-        None
+        let command = if exact(true, true, false, false, false) && key == "t" {
+            Some(AppCommand::NewTab)
+        } else if exact(true, true, false, false, false) && key == "w" {
+            Some(AppCommand::CloseTab)
+        } else if exact(true, false, false, false, false) && key == "pagedown" {
+            Some(AppCommand::NextTab)
+        } else if exact(true, false, false, false, false) && key == "pageup" {
+            Some(AppCommand::PreviousTab)
+        } else if exact(true, true, false, false, false) && key == "v" {
+            Some(AppCommand::Paste)
+        } else {
+            None
+        }?;
+        let metadata = command_metadata(command);
+        let available = match metadata.availability {
+            Availability::Always => true,
+            Availability::ActiveTab => availability.has_active_tab,
+            Availability::MultipleTabs => availability.has_multiple_tabs,
+        };
+        available.then_some(command)
     }
 }
 
@@ -114,22 +116,32 @@ pub fn command_metadata(command: AppCommand) -> CommandMetadata {
     match command {
         AppCommand::NewTab => CommandMetadata {
             label: "New Terminal",
+            shortcut: "Ctrl+Shift+T",
+            availability: Availability::Always,
             repeat: RepeatPolicy::Never,
         },
         AppCommand::CloseTab => CommandMetadata {
             label: "Close Tab",
+            shortcut: "Ctrl+Shift+W",
+            availability: Availability::ActiveTab,
             repeat: RepeatPolicy::Never,
         },
         AppCommand::NextTab => CommandMetadata {
             label: "Next Tab",
+            shortcut: "Ctrl+PageDown",
+            availability: Availability::MultipleTabs,
             repeat: RepeatPolicy::Allowed,
         },
         AppCommand::PreviousTab => CommandMetadata {
             label: "Previous Tab",
+            shortcut: "Ctrl+PageUp",
+            availability: Availability::MultipleTabs,
             repeat: RepeatPolicy::Allowed,
         },
         AppCommand::Paste => CommandMetadata {
             label: "Paste",
+            shortcut: "Ctrl+Shift+V",
+            availability: Availability::ActiveTab,
             repeat: RepeatPolicy::Never,
         },
     }
@@ -237,5 +249,18 @@ mod tests {
     fn consumed_application_release_is_not_forwarded() {
         assert!(CommandRouter::release_is_consumed("PageDown"));
         assert!(!CommandRouter::release_is_consumed("c"));
+    }
+
+    #[test]
+    fn metadata_is_the_shortcut_availability_and_repeat_source_of_truth() {
+        let metadata = command_metadata(AppCommand::CloseTab);
+        assert_eq!(metadata.shortcut, "Ctrl+Shift+W");
+        assert_eq!(metadata.availability, Availability::ActiveTab);
+        assert_eq!(metadata.repeat, RepeatPolicy::Never);
+
+        let metadata = command_metadata(AppCommand::NextTab);
+        assert_eq!(metadata.shortcut, "Ctrl+PageDown");
+        assert_eq!(metadata.availability, Availability::MultipleTabs);
+        assert_eq!(metadata.repeat, RepeatPolicy::Allowed);
     }
 }

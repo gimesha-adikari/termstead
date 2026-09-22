@@ -560,6 +560,9 @@ fn apply_vulkan_policy(args: &AppArgs) -> Result<(), String> {
 enum WorkerCommand {
     Acknowledge(Revision),
     RequestSnapshot,
+    CreateSession,
+    CloseBinding,
+    SetVisible(bool),
     Text(String),
     Key(KeyInput),
     Paste(String),
@@ -570,13 +573,35 @@ enum WorkerCommand {
 
 #[derive(Clone, Debug)]
 enum WorkerUpdate {
-    Snapshot(FullSnapshot),
+    BindingReady {
+        pane_id: PaneId,
+        snapshot: FullSnapshot,
+    },
+    Snapshot {
+        pane_id: PaneId,
+        snapshot: FullSnapshot,
+    },
     Deltas {
+        pane_id: PaneId,
         deltas: Vec<RenderDelta>,
         current_revision: Revision,
     },
-    Error(String),
-    Disconnected(String),
+    Title {
+        pane_id: PaneId,
+        title: String,
+    },
+    Error {
+        pane_id: PaneId,
+        error: String,
+    },
+    BindingFailed {
+        pane_id: PaneId,
+        error: String,
+    },
+    Disconnected {
+        pane_id: Option<PaneId>,
+        error: String,
+    },
 }
 
 // The application retains this name at the view boundary while the actual
@@ -617,6 +642,8 @@ struct TermsteadView {
     model: TerminalModel,
     renderer: TerminalRenderer,
     worker: WorkerHandle,
+    pane_id: PaneId,
+    visible: bool,
     counters: BenchmarkCounters,
     cursor_blink_enabled: bool,
     focus: FocusHandle,
@@ -641,9 +668,12 @@ struct TermsteadView {
 }
 
 impl TermsteadView {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         snapshot: FullSnapshot,
         worker: WorkerHandle,
+        pane_id: PaneId,
+        initially_visible: bool,
         args: &AppArgs,
         benchmark: BenchmarkConfig,
         started: Instant,
@@ -660,6 +690,8 @@ impl TermsteadView {
                 ..Default::default()
             }),
             worker,
+            pane_id,
+            visible: initially_visible,
             counters: benchmark.counters,
             cursor_blink_enabled: benchmark.cursor_blink_enabled,
             focus,
@@ -683,13 +715,15 @@ impl TermsteadView {
             recent_paint_stats: VecDeque::with_capacity(16),
         };
         let focus_in = cx.on_focus_in(&view.focus, window, |this, _window, _cx| {
-            this.worker.send(WorkerCommand::Focus(true));
+            this.worker.send(this.pane_id, WorkerCommand::Focus(true));
         });
         let blur = cx.on_blur(&view.focus, window, |this, _window, _cx| {
-            this.worker.send(WorkerCommand::Focus(false));
+            this.worker.send(this.pane_id, WorkerCommand::Focus(false));
         });
         view._subscriptions.extend([focus_in, blur]);
-        view.focus.focus(window);
+        if initially_visible {
+            view.focus.focus(window);
+        }
         view.counters.snapshot_application();
         view.counters.model_update();
         if view.counters.is_enabled() {
@@ -702,32 +736,72 @@ impl TermsteadView {
                 view.model.cursor().blinking,
             );
         }
-        view.worker
-            .send(WorkerCommand::Acknowledge(view.model.revision()));
+        view.worker.send(
+            view.pane_id,
+            WorkerCommand::Acknowledge(view.model.revision()),
+        );
         Ok(view)
     }
 
-    fn pump(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn activate(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
+        if self.visible {
+            return;
+        }
+        self.visible = true;
+        self.last_blink = Instant::now();
+        self.worker
+            .send(self.pane_id, WorkerCommand::SetVisible(true));
+        self.worker.send(self.pane_id, WorkerCommand::Focus(true));
+        self.focus.focus(window);
+    }
+
+    pub(crate) fn deactivate(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+        if !self.visible {
+            return;
+        }
+        self.visible = false;
+        self.worker
+            .send(self.pane_id, WorkerCommand::SetVisible(false));
+        self.worker.send(self.pane_id, WorkerCommand::Focus(false));
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        if let Some(active) = self.active_clipboard_read.take() {
+            active.cancellation.cancel();
+        }
+        self.ime = ImeState::default();
+    }
+
+    pub(crate) fn apply_updates(
+        &mut self,
+        updates: impl IntoIterator<Item = WorkerUpdate>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.visible {
+            return;
+        }
         self.counters.ui_pump_wake();
         let mut changed = false;
-        for update in self.worker.drain() {
+        for update in updates {
             self.counters.ipc_ui_notification();
             match update {
-                WorkerUpdate::Snapshot(snapshot) => match self.model.replace_snapshot(snapshot) {
-                    Ok(()) => {
-                        self.counters.snapshot_application();
-                        self.counters.model_update();
-                        changed = true;
-                        self.status = None;
+                WorkerUpdate::BindingReady { .. } => {}
+                WorkerUpdate::Snapshot { pane_id, snapshot } if pane_id == self.pane_id => {
+                    match self.model.replace_snapshot(snapshot) {
+                        Ok(()) => {
+                            self.counters.snapshot_application();
+                            self.counters.model_update();
+                            changed = true;
+                            self.status = None;
+                        }
+                        Err(error) => {
+                            self.status = Some(format!("invalid recovery snapshot: {error}"));
+                        }
                     }
-                    Err(error) => {
-                        self.status = Some(format!("invalid recovery snapshot: {error}"));
-                    }
-                },
+                }
                 WorkerUpdate::Deltas {
+                    pane_id,
                     deltas,
                     current_revision,
-                } => {
+                } if pane_id == self.pane_id => {
                     let had_deltas = !deltas.is_empty();
                     let mut applied = true;
                     for delta in deltas {
@@ -751,7 +825,8 @@ impl TermsteadView {
                             Err(error) => {
                                 self.status =
                                     Some(format!("delta chain requires snapshot: {error}"));
-                                self.worker.send(WorkerCommand::RequestSnapshot);
+                                self.worker
+                                    .send(self.pane_id, WorkerCommand::RequestSnapshot);
                                 applied = false;
                                 break;
                             }
@@ -763,19 +838,29 @@ impl TermsteadView {
                         } else {
                             current_revision
                         };
-                        self.worker.send(WorkerCommand::Acknowledge(revision));
+                        self.worker
+                            .send(self.pane_id, WorkerCommand::Acknowledge(revision));
                     }
                 }
-                WorkerUpdate::Error(error) => {
+                WorkerUpdate::Title { .. } => {}
+                WorkerUpdate::Error { pane_id, error } if pane_id == self.pane_id => {
                     self.status = Some(error.clone());
                     eprintln!("termstead: {error}");
                     changed = true;
                 }
-                WorkerUpdate::Disconnected(error) => {
+                WorkerUpdate::BindingFailed { pane_id, error } if pane_id == self.pane_id => {
+                    self.status = Some(error.clone());
+                    eprintln!("termstead: terminal binding failed for {pane_id:?}: {error}");
+                    changed = true;
+                }
+                WorkerUpdate::Disconnected { pane_id, error }
+                    if pane_id.is_none() || pane_id == Some(self.pane_id) =>
+                {
                     self.status = Some(format!("terminald disconnected: {error}"));
                     eprintln!("termstead: terminald disconnected: {error}");
                     changed = true;
                 }
+                _ => {}
             }
         }
         if self.cursor_blink_enabled
@@ -824,7 +909,7 @@ impl TermsteadView {
             self.pending_resize = None;
             return false;
         }
-        if self.worker.send(WorkerCommand::Resize(size)) {
+        if self.worker.send(self.pane_id, WorkerCommand::Resize(size)) {
             self.pending_resize = None;
             self.last_resize = Some(size);
             eprintln!(
@@ -856,6 +941,10 @@ impl TermsteadView {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.visible {
+            cx.stop_propagation();
+            return;
+        }
         if is_clipboard_shortcut(event) {
             if event.keystroke.key.eq_ignore_ascii_case("c") {
                 self.copy_test_clipboard(cx);
@@ -888,7 +977,7 @@ impl TermsteadView {
             event_type,
             modifiers,
         );
-        self.worker.send(WorkerCommand::Key(input));
+        self.worker.send(self.pane_id, WorkerCommand::Key(input));
         if ordinary_text {
             // GPUI's Linux platform would otherwise also commit key_char for
             // a held key after this listener returns, duplicating the semantic
@@ -898,13 +987,16 @@ impl TermsteadView {
     }
 
     fn on_key_up(&mut self, event: &KeyUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
+        if !self.visible {
+            return;
+        }
         let input = self.semantic_key(
             &event.keystroke.key,
             event.keystroke.key_char.as_deref(),
             terminal_core::KeyEventType::Release,
             event.keystroke.modifiers,
         );
-        self.worker.send(WorkerCommand::Key(input));
+        self.worker.send(self.pane_id, WorkerCommand::Key(input));
     }
 
     fn on_modifiers_changed(
@@ -944,6 +1036,9 @@ impl TermsteadView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) {
+        if !self.visible {
+            return;
+        }
         let Some(button) = core_mouse_button(event.button) else {
             return;
         };
@@ -960,6 +1055,9 @@ impl TermsteadView {
     }
 
     fn on_mouse_up(&mut self, event: &MouseUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
+        if !self.visible {
+            return;
+        }
         let Some(button) = core_mouse_button(event.button) else {
             return;
         };
@@ -978,6 +1076,9 @@ impl TermsteadView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) {
+        if !self.visible {
+            return;
+        }
         self.send_mouse(event.position, event.modifiers, MouseEventKind::Move, None);
     }
 
@@ -987,6 +1088,9 @@ impl TermsteadView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) {
+        if !self.visible {
+            return;
+        }
         let y = match event.delta {
             ScrollDelta::Pixels(delta) => f32::from(delta.y),
             ScrollDelta::Lines(delta) => delta.y,
@@ -1051,14 +1155,17 @@ impl TermsteadView {
             caps_lock: self.locks.caps_lock,
             num_lock: self.locks.num_lock,
         };
-        self.worker.send(WorkerCommand::Mouse(MouseInput {
-            kind,
-            button,
-            buttons_down: self.buttons_down,
-            column: cell.column,
-            row: cell.row,
-            modifiers: key_modifiers(semantic_modifiers),
-        }))
+        self.worker.send(
+            self.pane_id,
+            WorkerCommand::Mouse(MouseInput {
+                kind,
+                button,
+                buttons_down: self.buttons_down,
+                column: cell.column,
+                row: cell.row,
+                modifiers: key_modifiers(semantic_modifiers),
+            }),
+        )
     }
 
     fn clipboard_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1079,6 +1186,9 @@ impl TermsteadView {
     }
 
     fn paste_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.visible {
+            return;
+        }
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         {
             if let Some(active) = self.active_clipboard_read.take() {
@@ -1117,7 +1227,7 @@ impl TermsteadView {
                 "TERMSTEAD_CLIPBOARD paste_action=PasteRequest bytes={}",
                 text.len()
             );
-            self.worker.send(WorkerCommand::Paste(text));
+            self.worker.send(self.pane_id, WorkerCommand::Paste(text));
         }
     }
 
@@ -1142,7 +1252,7 @@ impl TermsteadView {
                         "TERMSTEAD_CLIPBOARD paste_action=PasteRequest request_id={request_id} bytes={}",
                         text.len()
                     );
-                    self.worker.send(WorkerCommand::Paste(text));
+                    self.worker.send(self.pane_id, WorkerCommand::Paste(text));
                 }
                 None => {
                     self.status = Some("clipboard has no text".to_owned());
@@ -1256,7 +1366,7 @@ impl Render for TermsteadView {
                             let _ = cx.update(|_, cx| {
                                 cursor_entity.update(cx, |view, cx| {
                                     view.cursor_wake_scheduled = false;
-                                    view.pump(cx);
+                                    view.apply_updates(Vec::new(), cx);
                                 })
                             });
                         })
@@ -1326,7 +1436,8 @@ impl gpui::EntityInputHandler for TermsteadView {
         _cx: &mut Context<Self>,
     ) {
         if !text.is_empty() {
-            self.worker.send(WorkerCommand::Text(text.to_owned()));
+            self.worker
+                .send(self.pane_id, WorkerCommand::Text(text.to_owned()));
         }
         self.ime.text.clear();
         self.ime.marked_range = None;
@@ -1559,7 +1670,10 @@ fn run_with_args(args: AppArgs) -> Result<(), String> {
                         cx,
                     )
                 });
-                let terminal_entity = shell_entity.read(cx).terminal_entity();
+                let terminal_entity = shell_entity
+                    .read(cx)
+                    .active_terminal_entity()
+                    .expect("initial shell tab is present");
                 if let Some(measure_after) = measurement_after {
                     let measurement_counters = measurement_counters.clone();
                     window
@@ -1648,13 +1762,13 @@ fn run_with_args(args: AppArgs) -> Result<(), String> {
                         .detach();
                 }
                 if let Some(mut wake_receiver) = ui_wake_receiver.take() {
-                    let pump_entity = terminal_entity.clone();
+                    let pump_shell = shell_entity.clone();
                     window
                         .spawn(cx, async move |cx| {
                             while wake_receiver.next().await.is_some() {
                                 if cx
-                                    .update(|_, cx| {
-                                        pump_entity.update(cx, |view, cx| view.pump(cx))
+                                    .update_window_entity(&pump_shell, |shell, window, cx| {
+                                        shell.pump_all(window, cx);
                                     })
                                     .is_err()
                                 {

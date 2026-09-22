@@ -36,11 +36,6 @@ impl PaneId {
     pub fn new() -> Self {
         Self(Uuid::new_v4())
     }
-
-    #[must_use]
-    pub fn short(self) -> String {
-        self.0.simple().to_string()[..8].to_owned()
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -56,6 +51,7 @@ impl PaneNode {
         }
     }
 
+    #[allow(dead_code)]
     #[must_use]
     pub fn leaf_id(&self) -> PaneId {
         match self {
@@ -123,9 +119,9 @@ impl TabState {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TabInsertError {
-    DuplicateTab(TabId),
-    DuplicatePane(PaneId),
-    DuplicateSession(SessionId),
+    TabIdAlreadyPresent(TabId),
+    PaneIdAlreadyPresent(PaneId),
+    SessionAlreadyBound(SessionId),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -135,6 +131,7 @@ pub struct WorkspaceState {
     pub(crate) active_tab: Option<TabId>,
 }
 
+#[allow(dead_code)]
 impl WorkspaceState {
     #[cfg(test)]
     #[must_use]
@@ -220,17 +217,17 @@ impl WorkspaceState {
 
     pub fn add_tab_checked(&mut self, tab: TabState) -> Result<TabId, TabInsertError> {
         if self.tab_by_id(tab.id).is_some() {
-            return Err(TabInsertError::DuplicateTab(tab.id));
+            return Err(TabInsertError::TabIdAlreadyPresent(tab.id));
         }
         if self.pane_by_id(tab.active_pane).is_some() {
-            return Err(TabInsertError::DuplicatePane(tab.active_pane));
+            return Err(TabInsertError::PaneIdAlreadyPresent(tab.active_pane));
         }
         if self
             .tabs
             .iter()
             .any(|item| item.session_id == tab.session_id)
         {
-            return Err(TabInsertError::DuplicateSession(tab.session_id));
+            return Err(TabInsertError::SessionAlreadyBound(tab.session_id));
         }
 
         let index = self
@@ -300,7 +297,6 @@ impl WorkspaceState {
         self.active_tab = self.tabs.first().map(TabState::id);
     }
 
-    #[must_use]
     pub fn validate_invariants(&self) -> Result<(), String> {
         let mut tab_ids = HashSet::new();
         let mut pane_ids = HashSet::new();
