@@ -168,7 +168,8 @@ detach rather than termination.
 
 Resource evidence used real daemon-backed tabs and the Intel Vulkan filter. The
 one-tab measurement is a confirmation sample; the three- and ten-tab rows are
-single approximately 30-second acceptance samples, not five-run campaigns:
+single near-30-second acceptance samples (28.277 s and 27.458 s respectively),
+not five-run campaigns and not full >=30 s campaigns:
 
 | scenario | combined RSS | GUI / daemon / shell RSS | threads (GUI / daemon / shells) | result |
 | --- | ---: | ---: | ---: | --- |
