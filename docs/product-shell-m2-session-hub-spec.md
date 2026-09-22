@@ -2,7 +2,7 @@
 
 ## Event-Driven Multiplexed SessionHub — Implementation Specification
 
-Status: approved for implementation planning
+Status: approved for implementation
 
 This specification covers Milestone 2 only. It replaces the current
 single-terminal request/polling bridge with one process-wide event-driven
@@ -278,6 +278,9 @@ The allocator is protected by the pending-map lock and follows this algorithm:
     response for that ID is stale and ignored without mutating current state;
 11. on disconnect, every remaining entry is failed once and the map is cleared.
 
+The handshake consumes request ID `1`; the operational allocator starts at `2`
+and therefore never reuses the handshake response ID either.
+
 The configured maximum pending request count is `64` unless source/resource
 review demonstrates a smaller value is sufficient. The constant is public to
 tests and is included in resource/backpressure evidence. A request ID is never
@@ -447,9 +450,11 @@ is discarded even if a future binding reuses the same `PaneId`.
 
 Synchronization algorithm:
 
-1. Initial attach/acquire submits a full-snapshot request without waiting on the
-   SessionHub thread; its request context contains `PaneId`, `SessionId`,
-   `AttachmentId`, and `generation`.
+1. Before the GPUI window is exposed, the bounded bootstrap phase performs
+   connect, attach, acquire, and the initial snapshot using the same transport
+   and a setup-only wait. Once the initial snapshot is ready, the SessionHub
+   command/event loop never waits for a response; every runtime request context
+   contains `PaneId`, `SessionId`, `AttachmentId`, and `generation`.
 2. The response is sent to the GPUI bridge as the one pending authoritative
    update for that binding. The binding waits for its acknowledgement before
    considering the revision applied.

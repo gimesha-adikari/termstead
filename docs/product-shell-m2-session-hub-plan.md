@@ -1,5 +1,7 @@
 # Product Shell Milestone 2 Implementation Plan
 
+Status: approved for implementation
+
 This plan executes `docs/product-shell-m2-session-hub-spec.md` on branch
 `product-shell-m2-session-hub`. It begins at clean main
 `b18b5d678af449b32696715363b95407ce4f54dc` and stops before Milestone 3.
@@ -71,7 +73,9 @@ This plan executes `docs/product-shell-m2-session-hub-spec.md` on branch
 
 1. Add `terminal-app/src/session_hub.rs`.
 2. Move connection/attach/acquire/snapshot setup into the one process-wide
-   SessionHub command thread.
+   SessionHub command thread. This is a bounded pre-window bootstrap wait;
+   after the initial snapshot is delivered, the runtime command/event loop
+   submits requests without waiting for responses.
 3. Add `SessionId ↔ PaneId` binding records and duplicate-binding rejection.
 4. Route all terminal commands through the bounded SessionHub command/event
    queue.
