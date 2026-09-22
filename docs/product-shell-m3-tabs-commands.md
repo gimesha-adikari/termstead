@@ -176,12 +176,14 @@ single approximately 30-second acceptance samples, not five-run campaigns:
 | three tabs, one active | 69,436 KiB | 32,988 / 10,688 / 25,760 KiB | 15 / 9 / 3 | measured |
 | ten tabs, one active | 145,808 KiB | 35,864 / 24,060 / 85,884 KiB | 15 / 23 / 10 | total target miss |
 
-The ten-tab run had nine inactive tabs with zero delta requests, snapshot
-requests, paints, row rebuilds, cursor invalidations, and model updates during
-the settled measurement window. Product-owned GUI plus daemon RSS was 59,924
-KiB; the total-combined 70 MiB criterion is not met after including ten real
-shell processes. This remains an explicit acceptance follow-up rather than a
-waived result.
+The ten-tab run had nine inactive tabs with zero *additional* delta requests,
+snapshot requests, paints, row rebuilds, cursor invalidations, and model
+updates between the settled `ready` and `measure` dumps. Their cumulative
+dumps retain the one initial snapshot and two initial deltas used to establish
+each binding. Product-owned GUI plus daemon RSS was 59,924 KiB; the
+total-combined 70 MiB criterion is not met after including ten real shell
+processes. This remains an explicit acceptance follow-up rather than a waived
+result.
 
 The live X11 run passed startup, two-tab creation, switching, resize/paint,
 CloseTab, bounded exit, and the existing clipboard probe. A fresh Wayland
