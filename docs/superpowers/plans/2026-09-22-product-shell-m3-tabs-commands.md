@@ -92,8 +92,8 @@
 - [ ] **Step 2: Run the focused terminal-app tests** and confirm missing pane-scoped behavior fails.
 - [ ] **Step 3: Add `pane_id`, `session_id`, and `visible` fields**; change all worker sends to include pane identity; split `pump` into `apply_updates` so the shell, not each child, drains the shared update channel.
 - [ ] **Step 4: Guard cursor wake/pump/clipboard completion and input handlers with `visible`; cancel an active clipboard read on deactivation so a hidden tab cannot deliver paste to the wrong session.
-- [ ] **Step 5: Preserve existing terminal model, renderer, IME, mouse, resize, focus, and clipboard algorithms; only change routing/ownership arguments.
-- [ ] **Step 6: Run `cargo test -p terminal-app --lib`, `cargo test -p terminal-render --lib`, and `cargo test -p terminal-input --lib`; commit `refactor: scope terminal views to tab bindings`.
+- [ ] **Step 5:** Preserve existing terminal model, renderer, IME, mouse, resize, focus, and clipboard algorithms; only change routing/ownership arguments.
+- [ ] **Step 6:** Run `cargo test -p terminal-app --lib`, `cargo test -p terminal-render --lib`, and `cargo test -p terminal-input --lib`; commit `refactor: scope terminal views to tab bindings`.
 
 ### Task 4: Add WindowShell tab runtime and compact TabBar
 
