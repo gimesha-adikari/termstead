@@ -113,7 +113,7 @@ campaigns are recorded in
 The product-core (GUI + terminald) ten-tab median is 52,055 KiB PSS and the
 whole process-set median is 95,578 KiB PSS / 145,548 KiB RSS. The literal
 all-process ten-tab RSS interpretation therefore remains unsuitable: the ten
-`/bin/bash` children alone account for 86,080 KiB RSS but 43,510 KiB PSS.
+`/bin/bash` children alone account for 86,032 KiB median RSS but 43,510 KiB PSS.
 The durable contract now keeps the unchanged 70 MiB ceiling for Termstead
 product core, measured by sum(PSS), while retaining whole-set RSS/PSS and shell
 private memory as diagnostics. This is a documented scope correction, not an
@@ -185,7 +185,7 @@ children:
 | --- | ---: | ---: | ---: | --- |
 | one tab, one active | 47,884 KiB RSS / 36,182 KiB PSS | 31,904 / 7,380 / 8,604 KiB RSS | 15 / 5 / 1 | core pass |
 | three tabs, one active | 69,692 KiB RSS / 49,506 KiB PSS | 32,956 / 10,824 / 25,792 KiB RSS | 15 / 9 / 3 | core pass |
-| ten tabs, one active | 145,548 KiB RSS / 95,578 KiB PSS | 35,724 / 23,760 / 86,080 KiB RSS | 15 / 23 / 10 | core pass; whole-set diagnostic |
+| ten tabs, one active | 145,548 KiB RSS / 95,578 KiB PSS | 35,724 / 23,760 / 86,032 KiB RSS | 15 / 23 / 10 | core pass; whole-set diagnostic |
 
 The ten-tab runs had nine inactive tabs with zero *additional* delta requests,
 snapshot requests, paints, row rebuilds, cursor invalidations, and model

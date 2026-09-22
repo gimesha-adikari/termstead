@@ -126,7 +126,7 @@ included in the core gate. The shell workload increases by `39,136 KiB PSS`
 (`~4,348 KiB` per shell), while its RSS increases by `77,476 KiB` because the
 ten `/bin/bash` processes each count roughly `4.3 MiB` of shared mappings.
 
-The 10-tab shell group has median RSS `86,080 KiB`, PSS `43,510 KiB`, and
+The 10-tab shell group has median RSS `86,032 KiB`, PSS `43,510 KiB`, and
 private `42,940 KiB`; median `Shared_Clean` is `43,084 KiB` and
 `Shared_Dirty` is zero. This directly quantifies why the old shell RSS sum is
 not unique physical memory. The daemon grows from five to twenty-three threads,
