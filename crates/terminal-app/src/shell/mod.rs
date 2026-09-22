@@ -309,6 +309,19 @@ impl WindowShell {
             TabAcceptanceAction::PreviousTab => {
                 self.dispatch_command(AppCommand::PreviousTab, None, window, cx);
             }
+            TabAcceptanceAction::Paste => {
+                if let Some(tab_id) = self.workspace.active_tab_id()
+                    && let Some(tab) = self.workspace.tab_by_id(tab_id)
+                {
+                    eprintln!(
+                        "TERMSTEAD_TAB_PASTE_TARGET tab_id={:?} pane_id={:?} session={}",
+                        tab.id(),
+                        tab.pane_id(),
+                        tab.session_id(),
+                    );
+                }
+                self.dispatch_command(AppCommand::Paste, None, window, cx);
+            }
             TabAcceptanceAction::CloseActive => {
                 self.dispatch_command(AppCommand::CloseTab, None, window, cx);
             }

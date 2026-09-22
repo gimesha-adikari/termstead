@@ -561,6 +561,7 @@ pub(crate) enum TabAcceptanceAction {
     NewTab,
     NextTab,
     PreviousTab,
+    Paste,
     CloseActive,
     CloseIndex(usize),
     Send { index: usize, text: String },
@@ -581,6 +582,7 @@ pub(crate) fn parse_tab_acceptance_script(
                 "new" => Ok(TabAcceptanceAction::NewTab),
                 "next" => Ok(TabAcceptanceAction::NextTab),
                 "prev" | "previous" => Ok(TabAcceptanceAction::PreviousTab),
+                "paste" => Ok(TabAcceptanceAction::Paste),
                 "close" => Ok(TabAcceptanceAction::CloseActive),
                 "exit" => Ok(TabAcceptanceAction::Exit),
                 _ if action == "dump" => Ok(TabAcceptanceAction::Dump("state".to_owned())),
@@ -1445,6 +1447,10 @@ fn clipboard_completion_is_current(active_request_id: Option<u64>, request_id: u
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 impl Drop for TermsteadView {
     fn drop(&mut self) {
+        // Acceptance-only lifetime evidence; normal runs keep this disabled.
+        if self.counters.is_enabled() {
+            eprintln!("TERMSTEAD_VIEW_DROPPED pane_id={:?}", self.pane_id);
+        }
         if let Some(active) = self.active_clipboard_read.take() {
             active.cancellation.cancel();
         }
@@ -2189,22 +2195,23 @@ mod tests {
     #[test]
     fn tab_acceptance_script_is_finite_and_uses_stable_action_types() {
         let actions = parse_tab_acceptance_script(
-            "new,wait:25,next,send:1:echo marker\\n,close:0,dump:state,exit",
+            "new,wait:25,next,paste,send:1:echo marker\\n,close:0,dump:state,exit",
         )
         .expect("acceptance script parses");
 
         assert!(matches!(actions[0], TabAcceptanceAction::NewTab));
         assert!(matches!(actions[1], TabAcceptanceAction::Wait(_)));
         assert!(matches!(actions[2], TabAcceptanceAction::NextTab));
+        assert!(matches!(actions[3], TabAcceptanceAction::Paste));
         assert!(matches!(
-            &actions[3],
+            &actions[4],
             TabAcceptanceAction::Send { index: 1, text } if text == "echo marker\n"
         ));
-        assert!(matches!(actions[4], TabAcceptanceAction::CloseIndex(0)));
+        assert!(matches!(actions[5], TabAcceptanceAction::CloseIndex(0)));
         assert!(matches!(
-            &actions[5],
+            &actions[6],
             TabAcceptanceAction::Dump(label) if label == "state"
         ));
-        assert!(matches!(actions[6], TabAcceptanceAction::Exit));
+        assert!(matches!(actions[7], TabAcceptanceAction::Exit));
     }
 }

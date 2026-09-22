@@ -918,11 +918,19 @@ impl HubState {
             operation: RequestOperation::Input,
             expected_response,
         };
-        if let Err(error) = self.submit(request_kind, request, context) {
-            self.publish_error(
+        match self.submit(request_kind, request, context) {
+            Ok(request_id) => {
+                if self.counters.is_enabled() && request_kind == MessageKind::PasteRequest {
+                    eprintln!(
+                        "TERMSTEAD_PASTEREQUEST_TARGET request={request_id:?} pane_id={pane_id:?} session={} attachment={}",
+                        identity.session_id, identity.attachment_id.0,
+                    );
+                }
+            }
+            Err(error) => self.publish_error(
                 pane_id,
                 format!("daemon input request could not be submitted: {error}"),
-            );
+            ),
         }
     }
 
