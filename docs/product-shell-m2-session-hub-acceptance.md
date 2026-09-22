@@ -155,6 +155,18 @@ The measured GUI/daemon/shell thread counts were stable at approximately
 `15/5/1`; the new architecture adds one fixed hub thread and one fixed IPC
 reader thread, not per-session workers or pollers.
 
+Independent review confirmation used nine complete aggregate samples from the
+same Wayland-only, Intel-filtered, 30-second protocol. Combined RSS values were
+`45084, 44856, 44696, 45068, 44976, 44848, 44932, 44908, 45100 KiB`, giving a
+min/median/max of `44696/44932/45100 KiB`. Against the accepted M1 median of
+`43228 KiB`, the median increase is `1704 KiB` (`1.66 MiB`), below the `+2 MiB`
+limit. GUI CPU values were `<0.033, <0.033, <0.033, 0.099, <0.033, <0.033,
+<0.033, 0.165, 0.399%`; no value exceeded `0.5%`. Ten startup markers from
+the same artifact ranged from `50.097` to `75.396 ms`; the median was
+`53.4405 ms` and the nearest-rank p95 was `75.396 ms`. One replacement probe
+completed the measurement window and instrumentation but did not emit the
+wrapper aggregate line, so it is not counted as a CPU/RSS sample.
+
 The only direct async dependency added is the already-locked `futures`
 `0.3.34` channel family. It supplies the bounded GPUI wake-token stream that
 the existing `Window::spawn` bridge awaits; it adds no executor or runtime
@@ -179,6 +191,10 @@ wrong response kind fails the affected hub binding closed instead of leaving a
 sync request stuck; and an attach operation that commits a pending revision
 publishes the wake to existing subscribers. Focused IPC, SessionHub, and
 daemon tests remain passing after these corrections.
+
+The pre-window setup wait is also bounded to five seconds per response and
+cancels the request before failing startup; this keeps a daemon that accepts a
+socket but stops responding from holding application startup indefinitely.
 
 ## Limitations and follow-ups
 

@@ -24,6 +24,7 @@ use super::{
 use crate::shell::model::PaneId;
 
 const IPC_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const SETUP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 enum HubMessage {
@@ -650,6 +651,7 @@ where
     let request_id = client
         .submit(request_kind, request)
         .map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + SETUP_RESPONSE_TIMEOUT;
     loop {
         let batch = client.drain();
         if let Some(error) = batch.disconnected {
@@ -673,12 +675,28 @@ where
             }
             return terminal_ipc::decode_body(&response.body).map_err(|error| error.to_string());
         }
-        match commands.recv() {
-            HubMessage::TransportReady => {}
-            HubMessage::Shutdown => {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            client.cancel(request_id);
+            return Err(format!(
+                "timed out waiting for {:?} during SessionHub setup",
+                response_kind
+            ));
+        }
+        match commands.recv_timeout(remaining) {
+            None => {
+                client.cancel(request_id);
+                return Err(format!(
+                    "timed out waiting for {:?} during SessionHub setup",
+                    response_kind
+                ));
+            }
+            Some(HubMessage::TransportReady) => {}
+            Some(HubMessage::Shutdown) => {
+                client.cancel(request_id);
                 return Err("SessionHub stopped during setup".to_owned());
             }
-            HubMessage::Command(_) | HubMessage::UiUpdateDrained => {}
+            Some(HubMessage::Command(_) | HubMessage::UiUpdateDrained) => {}
         }
     }
 }

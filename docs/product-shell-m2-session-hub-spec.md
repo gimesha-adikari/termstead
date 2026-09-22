@@ -264,19 +264,18 @@ The allocator is protected by the pending-map lock and follows this algorithm:
 
 1. candidate starts at the next monotonically increasing counter value;
 2. candidate `0` is never issued;
-3. an ID already present in `pending` cannot be issued;
-4. the counter advances without reuse;
-5. if advancing would wrap after `u64::MAX`, the transport returns
+3. the monotonic counter advances without searching for or reusing an ID;
+4. if the next candidate is `u64::MAX`, the transport returns
    `RequestIdExhausted` and closes the connection;
-6. if the bounded pending capacity is full, submission fails with
-   `TooManyInFlight` without consuming a request ID;
-7. the ID is inserted in `pending` before the frame is written;
-8. on write failure, it is removed and the submission fails;
-9. on response, the reader removes exactly that entry and places one
+5. if the bounded pending capacity is full, submission fails with
+   `PendingLimit` without consuming a request ID;
+6. the ID is inserted in `pending` before the frame is written;
+7. on write failure, it is removed and the submission fails;
+8. on response, the reader removes exactly that entry and places one
    completion in the inbound response inbox;
-10. on cancellation or a request-level deadline, the entry is removed; a later
-    response for that ID is stale and ignored without mutating current state;
-11. on disconnect, every remaining entry is failed once and the map is cleared.
+9. on explicit cancellation, the entry is removed; a later response for that
+   ID is stale and ignored without mutating current state;
+10. on disconnect, every remaining entry is failed once and the map is cleared.
 
 The handshake consumes request ID `1`; the operational allocator starts at `2`
 and therefore never reuses the handshake response ID either.
@@ -456,7 +455,8 @@ Synchronization algorithm:
 
 1. Before the GPUI window is exposed, the bounded bootstrap phase performs
    connect, attach, acquire, and the initial snapshot using the same transport
-   and a setup-only wait. Once the initial snapshot is ready, the SessionHub
+   and a setup-only wait bounded to five seconds per response. Once the initial
+   snapshot is ready, the SessionHub
    command/event loop never waits for a response; every runtime request context
    contains `PaneId`, `SessionId`, `AttachmentId`, and `generation`.
 2. The response is sent to the GPUI bridge as the one pending authoritative
