@@ -69,8 +69,10 @@ measurement. Every sampled window was at least 30 seconds.
 
 ### Per-run medians
 
-Values are KiB. Each process row is `RSS / PSS / private`; total rows sum the
-three process groups. CPU is GUI/daemon/shell percent over the sampled window.
+Values are KiB. Each process row is `RSS / PSS / private`; total rows are the
+median of the per-sample sums across the three process groups, so they can
+differ by a few KiB from adding the displayed component medians. CPU is
+GUI/daemon/shell percent over the sampled window.
 
 | tabs | run | actual seconds | GUI | terminald | shells | total RSS / PSS / private | CPU |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
