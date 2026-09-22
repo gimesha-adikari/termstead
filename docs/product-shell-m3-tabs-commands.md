@@ -61,9 +61,11 @@ cursor-blink work.
 Switching tabs sends `SetVisible(false)` and `Focus(false)` to the old binding,
 then makes the new entity visible/focused. SessionHub suppresses hidden
 snapshot/delta delivery, retains the newest desired revision, cancels an
-in-flight synchronization where necessary, and forces one authoritative
-snapshot recovery on reveal. This prevents a stale hidden UI acknowledgement
-from blocking the binding.
+in-flight synchronization where necessary, and starts delta recovery from the
+last applied revision on reveal. A full snapshot is requested only when the
+daemon reports that the delta journal cannot satisfy that revision. This
+prevents a stale hidden UI acknowledgement from blocking the binding while
+keeping reveal recovery bounded.
 
 ## Application commands
 
@@ -86,11 +88,12 @@ command path and stable TabId targeting.
 
 ## Validation record
 
-The focused terminal-app library suite passes with 40 tests, including 8 shell
-model tests, 5 command-router tests, and 10 SessionHub tests. The renderer,
+The focused terminal-app library suite passes with 41 tests, including the
+finite acceptance-script parser test, 8 shell model tests, 6 command-router
+tests, and 10 SessionHub tests. The renderer,
 input, IPC, daemon, and exact production clipboard-reader suites pass with 21,
 13, 21, 10, and 8 tests respectively. Both normal and serialized workspace
-runs pass with 153 substantive tests and no failures; the 8 clipboard-reader
+runs pass with 154 substantive tests and no failures; the 8 clipboard-reader
 tests are a separately feature-gated integration suite.
 
 The real Wayland release smoke reached negotiated protocol minor 2/event mode,
@@ -111,11 +114,10 @@ CPU limit.
 
 The command/model and SessionHub tests prove stable identity, tab lifecycle,
 hidden-tab synchronization policy, bounded update backpressure, and stale
-completion rejection. They do not replace live multi-tab interaction proof.
-No Wayland input injector is installed on this host, so physical tab
-shortcuts, rapid switching, hidden-tab reveal, and three-/ten-tab resource
-measurements remain explicitly untested rather than inferred. No pixel-perfect
-claim is made.
+completion rejection. The finite acceptance script adds real daemon-backed
+multi-tab interaction, rapid switching, hidden-tab reveal, close/recreate, and
+three-/ten-tab resource evidence without claiming physical shortcut injection.
+No pixel-perfect claim is made.
 
 Current result: `PRODUCT SHELL MILESTONE 3: PASS WITH FOLLOW-UPS`.
 The implementation is ready for review, but the product-tabs acceptance hold
@@ -124,3 +126,69 @@ performed on the host.
 
 No protocol, daemon, terminal-engine, terminal-input, terminal-render, GPUI,
 Vulkan-policy, or clipboard implementation changes are part of M3.
+
+## Final multi-tab runtime acceptance
+
+The final runtime gate used the hidden, finite `--benchmark-tab-script` control
+path. It is disabled unless explicitly supplied, runs inside the real GPUI
+window, dispatches `NewTab`, `NextTab`, `PreviousTab`, and `CloseTab` through
+`WindowShell`, and creates real daemon sessions and SessionHub bindings. Its
+`send:<index>:<text>` action was used only to generate controlled PTY output;
+it still routes through the production `WorkerCommand::Text` and SessionHub
+path. The hook does not mutate the model directly, add a timer or thread, or
+change normal startup and keyboard behavior.
+
+The corrected hidden-tab policy retains the newest desired revision while a tab
+is inactive. Reveal starts `RequestDeltas` from the last applied revision and
+falls back to a snapshot only after `SnapshotRequired`; it does not force a
+snapshot merely because visibility changed.
+
+The three-tab real Wayland run produced these stable identities:
+
+| tab | TabId | PaneId | SessionId |
+| --- | --- | --- | --- |
+| A | `64661800-d326-4791-b6f6-30cd8564ffba` | `d4a2034b-ed62-40d1-8a78-27d54bdd318e` | `cd4da6bbecfd46428fb34c055fcf6dd6` |
+| B | `d7b62d47-1e1c-4476-8b75-391977c1e438` | `b14f4fc3-be4b-4e14-a7ab-2f3276434068` | `812c7f7a97214740a0c931c28f914fea` |
+| C | `ade8badf-8f9d-4e33-8bc8-329acede18b6` | `4fb57240-dcc7-4fef-9fa5-d09c31e7a1ca` | `d1e253fb940f449289c8ce5c89f44d0c` |
+
+Creation, `C → A` wraparound, `A → B`, `B → A`, inactive close, active close,
+close-all empty state, and NewTab-from-empty all passed. The hidden B test left
+the model at revision 3 while controlled output advanced the daemon to
+revision 4. B performed zero additional hidden paints, row rebuilds, model
+updates, cursor invalidations, snapshot requests, or delta requests. Reveal
+issued one delta request from revision 3 and applied revision 4. A repeated
+hide/output/reveal cycle also passed. A controlled title fixture changed only
+B's label to `B_TITLE`.
+
+The app logs showed one `termstead-session-hub` runtime path for all tabs and
+one process-wide event-mode transport; the three-tab and ten-tab runs had one
+GUI process, no per-tab GUI reader/hub threads, and zero legacy polling ticks.
+Closed sessions remained `Running` in `termctl list`, confirming CloseTab is a
+detach rather than termination.
+
+Resource evidence used real daemon-backed tabs and the Intel Vulkan filter. The
+one-tab measurement is a confirmation sample; the three- and ten-tab rows are
+single approximately 30-second acceptance samples, not five-run campaigns:
+
+| scenario | combined RSS | GUI / daemon / shell RSS | threads (GUI / daemon / shells) | result |
+| --- | ---: | ---: | ---: | --- |
+| one-tab acceptance benchmark, tab hook disabled | 48,204 KiB | 32,240 / 7,360 / 8,604 KiB | 15 / 5 / 1 | pass |
+| three tabs, one active | 69,436 KiB | 32,988 / 10,688 / 25,760 KiB | 15 / 9 / 3 | measured |
+| ten tabs, one active | 145,808 KiB | 35,864 / 24,060 / 85,884 KiB | 15 / 23 / 10 | total target miss |
+
+The ten-tab run had nine inactive tabs with zero delta requests, snapshot
+requests, paints, row rebuilds, cursor invalidations, and model updates during
+the settled measurement window. Product-owned GUI plus daemon RSS was 59,924
+KiB; the total-combined 70 MiB criterion is not met after including ten real
+shell processes. This remains an explicit acceptance follow-up rather than a
+waived result.
+
+The live X11 run passed startup, two-tab creation, switching, resize/paint,
+CloseTab, bounded exit, and the existing clipboard probe. A fresh Wayland
+clipboard probe after the M3 routing change produced one active-tab
+`PasteRequest` through the asynchronous reader. Physical shortcuts and pixel
+capture remain separate release follow-ups.
+
+Current result: `PRODUCT SHELL MILESTONE 3: PASS WITH FOLLOW-UPS`.
+Current tabs hold: `PRODUCT TABS HOLD: OPEN` because the approved ten-tab
+total-combined RSS target is not met. Milestone 4 remains blocked.
