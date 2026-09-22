@@ -95,7 +95,9 @@ pub enum TransportError {
     WakeChannelClosed,
     #[error("transport wake channel is full while no wake was pending")]
     WakeChannelFull,
-    #[error("daemon rejected handshake: {0}")]
+    #[error("daemon rejected handshake ({code}): {message}")]
+    HandshakeRejected { code: ErrorCode, message: String },
+    #[error("handshake failed: {0}")]
     Handshake(String),
 }
 
@@ -510,7 +512,10 @@ fn connect_handshake(
 ) -> Result<(UnixStream, u16, u64), TransportError> {
     match connect_handshake_attempt(path, timeout, PROTOCOL_MINOR, CAPABILITIES_V2) {
         Ok(value) => Ok(value),
-        Err(TransportError::Handshake(_)) if PREVIOUS_PROTOCOL_MINOR < PROTOCOL_MINOR => {
+        Err(TransportError::HandshakeRejected {
+            code: ErrorCode::ProtocolMismatch,
+            ..
+        }) if PREVIOUS_PROTOCOL_MINOR < PROTOCOL_MINOR => {
             connect_handshake_attempt(path, timeout, PREVIOUS_PROTOCOL_MINOR, CAPABILITIES_V1)
         }
         Err(error) => Err(error),
@@ -551,10 +556,10 @@ fn connect_handshake_attempt(
     }
     if kind == MessageKind::Error {
         let error: ErrorResponse = decode_body(&frame.body)?;
-        return Err(TransportError::Handshake(format!(
-            "{}: {}",
-            error.code, error.message
-        )));
+        return Err(TransportError::HandshakeRejected {
+            code: error.code,
+            message: error.message,
+        });
     }
     if kind != MessageKind::DaemonHello {
         return Err(TransportError::Handshake(
@@ -597,10 +602,26 @@ mod tests {
         let mut state = InboundState::new();
         assert_eq!(state.allocate_request_id().unwrap(), RequestId(2));
         assert_eq!(state.allocate_request_id().unwrap(), RequestId(3));
-        state.next_request_id = u64::MAX;
+        state.next_request_id = u64::MAX - 1;
+        assert_eq!(
+            state.allocate_request_id().unwrap(),
+            RequestId(u64::MAX - 1)
+        );
         assert_eq!(
             state.allocate_request_id(),
             Err(TransportError::RequestIdExhausted)
+        );
+    }
+
+    #[test]
+    fn pending_request_capacity_is_bounded() {
+        let mut state = InboundState::new();
+        for _ in 0..MAX_PENDING_REQUESTS {
+            state.allocate_request_id().unwrap();
+        }
+        assert_eq!(
+            state.allocate_request_id(),
+            Err(TransportError::PendingLimit)
         );
     }
 
@@ -780,6 +801,63 @@ mod tests {
             vec![second, first]
         );
 
+        client.shutdown();
+        server.join().unwrap();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn handshake_retries_once_only_after_protocol_mismatch() {
+        static NEXT_SOCKET: AtomicU64 = AtomicU64::new(1500);
+        let path: PathBuf = std::env::temp_dir().join(format!(
+            "termstead-transport-{}-{}.sock",
+            std::process::id(),
+            NEXT_SOCKET.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let server = thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            let first_hello = read_frame(&mut first).unwrap();
+            let first_body: ClientHello = decode_body(&first_hello.body).unwrap();
+            assert_eq!(first_body.protocol_minor, PROTOCOL_MINOR);
+            assert_eq!(first_body.capabilities, CAPABILITIES_V2);
+            write_message(
+                &mut first,
+                MessageKind::Error,
+                first_hello.header.request_id,
+                &ErrorResponse {
+                    code: ErrorCode::ProtocolMismatch,
+                    message: "newer minor rejected".to_owned(),
+                },
+            )
+            .unwrap();
+            drop(first);
+
+            let (mut second, _) = listener.accept().unwrap();
+            let second_hello = read_frame(&mut second).unwrap();
+            let second_body: ClientHello = decode_body(&second_hello.body).unwrap();
+            assert_eq!(second_body.protocol_minor, PREVIOUS_PROTOCOL_MINOR);
+            assert_eq!(second_body.capabilities, CAPABILITIES_V1);
+            write_message(
+                &mut second,
+                MessageKind::DaemonHello,
+                second_hello.header.request_id,
+                &DaemonHello {
+                    protocol_minor: PREVIOUS_PROTOCOL_MINOR,
+                    daemon_version: "old-daemon".to_owned(),
+                    minimum_client_minor: MIN_PROTOCOL_MINOR,
+                    capabilities: CAPABILITIES_V1,
+                },
+            )
+            .unwrap();
+        });
+
+        let (wake_sender, _wake_receiver) = mpsc::sync_channel(8);
+        let mut client = MultiplexedClient::connect(&path, Duration::from_secs(1), wake_sender)
+            .expect("protocol-mismatch retry should connect at the previous minor");
+        assert_eq!(client.negotiated_protocol_minor(), PREVIOUS_PROTOCOL_MINOR);
+        assert!(!client.render_ready_supported());
         client.shutdown();
         server.join().unwrap();
         let _ = std::fs::remove_file(path);

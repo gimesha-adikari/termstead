@@ -332,6 +332,10 @@ The reader thread reads complete frames until EOF or a protocol/I/O failure.
   the bounded coalescing inbox. Existing child/title/bell events are inserted
   without changing their payload semantics. An unknown unsolicited kind closes
   the transport rather than being silently treated as a state update.
+- A response whose kind does not match its registered request context is a
+  protocol fault: the affected binding is failed closed and the hub shuts down
+  the transport rather than leaving an authoritative synchronization request
+  permanently in flight.
 
 The SessionHub receives an edge-triggered `TransportReady` signal. The signal
 is not one signal per frame: the transport inbox records bounded response

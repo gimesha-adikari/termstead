@@ -971,10 +971,14 @@ impl HubState {
             return;
         }
         if kind != context.expected_response {
-            self.publish_error(format!(
+            let error = format!(
                 "daemon returned {kind:?}; expected {:?}",
                 context.expected_response
-            ));
+            );
+            if self.binding.sync_in_flight == Some(request_id) {
+                self.binding.sync_in_flight = None;
+            }
+            self.publish_disconnected(error);
             return;
         }
         match context.operation {

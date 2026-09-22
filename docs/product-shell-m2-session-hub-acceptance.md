@@ -172,6 +172,14 @@ hub. The fix validates each existing response kind against its actual wire
 type, with a focused regression test. The subsequent release Wayland startup,
 resize, clipboard, and reconnect smokes completed without that error.
 
+The independent review also corrected three bounded-lifecycle edges. The
+multiplex handshake now retries only for an explicit remote
+`ProtocolMismatch`, never for arbitrary malformed handshake failures; a
+wrong response kind fails the affected hub binding closed instead of leaving a
+sync request stuck; and an attach operation that commits a pending revision
+publishes the wake to existing subscribers. Focused IPC, SessionHub, and
+daemon tests remain passing after these corrections.
+
 ## Limitations and follow-ups
 
 - `NOT TESTED`: physical keyboard/mouse/IME acceptance; that belongs to the

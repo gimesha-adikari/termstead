@@ -396,7 +396,13 @@ impl Session {
         events: Arc<DaemonEventSink>,
         render_ready: bool,
     ) -> Result<AttachSessionResponse, RequestError> {
-        self.publish_render_delta()?;
+        let committed_delta = self.publish_render_delta()?;
+        if let Some(delta) = committed_delta {
+            // Attaching a second client may be the operation that commits a
+            // pending engine revision. Existing subscribers still need the
+            // wake; the new subscriber receives the authoritative snapshot.
+            self.publish_render_ready(delta.new_revision);
+        }
         self.access
             .lock()
             .expect("session access mutex poisoned")
