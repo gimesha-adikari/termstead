@@ -9,7 +9,7 @@ use terminal_core::{
     AcquireControlRequest, AcquireControlResponse, AttachSessionRequest, AttachSessionResponse,
     CreateSessionRequest, CreateSessionResponse, DeltaSyncResponse, FocusChangedRequest,
     FullSnapshot, GridSize, KeyInputRequest, ListSessionsRequest, ListSessionsResponse,
-    MouseInputRequest, PasteRequest, RenderReadyEvent, RequestDeltasRequest, Revision, SessionId,
+    MouseInputRequest, RenderReadyEvent, RequestDeltasRequest, Revision, SessionId,
     SessionLifecycle, SnapshotRequest, SnapshotResponse, TextInputRequest,
 };
 use terminal_ipc::{
@@ -28,10 +28,16 @@ const SETUP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 enum HubMessage {
-    Command(WorkerCommand),
+    Command(HubCommand),
     TransportReady,
     Shutdown,
     UiUpdateDrained,
+}
+
+#[derive(Debug)]
+struct HubCommand {
+    pane_id: PaneId,
+    command: WorkerCommand,
 }
 
 const HUB_COMMAND_CAPACITY: usize = 256;
@@ -43,7 +49,7 @@ struct HubInbox {
 }
 
 struct HubInboxState {
-    commands: VecDeque<WorkerCommand>,
+    commands: VecDeque<HubCommand>,
     capacity: usize,
     transport_ready: bool,
     ui_update_drained: bool,
@@ -52,8 +58,8 @@ struct HubInboxState {
 
 #[derive(Debug)]
 enum HubSendError {
-    Full(WorkerCommand),
-    Closed(WorkerCommand),
+    Full(HubCommand),
+    Closed(HubCommand),
 }
 
 impl HubInbox {
@@ -72,7 +78,7 @@ impl HubInbox {
         }
     }
 
-    fn send_command(&self, command: WorkerCommand) -> Result<(), HubSendError> {
+    fn send_command(&self, command: HubCommand) -> Result<(), HubSendError> {
         let mut state = self.state.lock().expect("hub inbox mutex poisoned");
         while state.commands.len() >= state.capacity && !state.shutdown {
             state = self.not_full.wait(state).expect("hub inbox mutex poisoned");
@@ -85,7 +91,7 @@ impl HubInbox {
         Ok(())
     }
 
-    fn try_send_command(&self, command: WorkerCommand) -> Result<(), HubSendError> {
+    fn try_send_command(&self, command: HubCommand) -> Result<(), HubSendError> {
         let mut state = self.state.lock().expect("hub inbox mutex poisoned");
         if state.shutdown {
             return Err(HubSendError::Closed(command));
@@ -250,6 +256,17 @@ impl BindingRegistry {
             .get(&identity.session_id)
             .is_some_and(|current| *current == identity)
     }
+
+    fn remove(&mut self, identity: BindingIdentity) -> bool {
+        let removed_session = self
+            .by_session
+            .remove(&identity.session_id)
+            .is_some_and(|current| current == identity);
+        if removed_session {
+            self.by_pane.remove(&identity.pane_id);
+        }
+        removed_session
+    }
 }
 
 struct BindingState {
@@ -261,6 +278,7 @@ struct BindingState {
     pending_update: Option<WorkerUpdate>,
     force_snapshot: bool,
     next_legacy_poll: Option<Instant>,
+    visible: bool,
 }
 
 impl BindingState {
@@ -274,11 +292,13 @@ impl BindingState {
             pending_update: None,
             force_snapshot: false,
             next_legacy_poll: legacy_mode.then_some(Instant::now() + IPC_IDLE_POLL_INTERVAL),
+            visible: true,
         }
     }
 
     fn can_start_sync(&self) -> bool {
-        self.sync_in_flight.is_none()
+        self.visible
+            && self.sync_in_flight.is_none()
             && self.awaiting_ui_ack.is_none()
             && self.pending_update.is_none()
     }
@@ -303,18 +323,33 @@ impl BindingState {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RequestOperation {
     Snapshot,
+    InitialSnapshot,
     Deltas,
     Input,
+    CreateSession,
+    AttachSession,
+    AcquireControl,
+    Cleanup,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct RequestContext {
-    identity: BindingIdentity,
+    pane_id: PaneId,
+    identity: Option<BindingIdentity>,
     operation: RequestOperation,
     expected_response: MessageKind,
+}
+
+struct PendingCreate {
+    generation: u64,
+    session_id: Option<SessionId>,
+    attachment_id: Option<terminal_core::AttachmentId>,
+    cancelled: bool,
+    visible: bool,
+    control_acquired: bool,
 }
 
 #[derive(Clone)]
@@ -401,7 +436,7 @@ impl SessionHubHandle {
         ))
     }
 
-    pub(super) fn send(&self, command: WorkerCommand) -> bool {
+    pub(super) fn send(&self, pane_id: PaneId, command: WorkerCommand) -> bool {
         if self.disabled {
             return true;
         }
@@ -409,6 +444,8 @@ impl SessionHubHandle {
             &command,
             WorkerCommand::Mouse(input) if input.kind == terminal_core::MouseEventKind::Move
         );
+        let command_name = command_name(&command);
+        let command = HubCommand { pane_id, command };
         if is_mouse_move {
             return match self.commands.try_send_command(command) {
                 Ok(()) => true,
@@ -428,17 +465,17 @@ impl SessionHubHandle {
         }
         match self.commands.send_command(command) {
             Ok(()) => true,
-            Err(HubSendError::Closed(command)) => {
+            Err(HubSendError::Closed(_command)) => {
                 eprintln!(
                     "TERMSTEAD_IPC_COMMAND_DROPPED kind={} reason=hub_disconnected",
-                    command_name(&command)
+                    command_name
                 );
                 false
             }
-            Err(HubSendError::Full(command)) => {
+            Err(HubSendError::Full(_command)) => {
                 eprintln!(
                     "TERMSTEAD_IPC_COMMAND_DROPPED kind={} reason=command_queue_full",
-                    command_name(&command)
+                    command_name
                 );
                 false
             }
@@ -600,6 +637,7 @@ fn initialize_session(
         },
     )
     .map_err(|error| format!("failed to obtain the initial terminal snapshot: {error}"))?;
+    counters.for_pane(pane_id).snapshot_request();
 
     let render_ready_supported = client.render_ready_supported();
     let legacy_mode = sync_enabled && !render_ready_supported;
@@ -613,7 +651,12 @@ fn initialize_session(
     let mut hub = HubState {
         client,
         bindings,
-        binding: BindingState::new(identity, snapshot.snapshot.revision, legacy_mode),
+        binding_states: HashMap::from([(
+            pane_id,
+            BindingState::new(identity, snapshot.snapshot.revision, legacy_mode),
+        )]),
+        pending_creates: HashMap::new(),
+        pending_unbound_updates: HashMap::new(),
         requests: HashMap::new(),
         updates,
         ui_wake_sender,
@@ -624,12 +667,15 @@ fn initialize_session(
     };
     for event in initial_events {
         if let InboundEvent::RenderReady(event) = event
-            && event.session_id == hub.binding.identity.session_id
+            && event.session_id == identity.session_id
         {
-            hub.binding.observe_revision(event.revision);
+            hub.binding_states
+                .get_mut(&pane_id)
+                .expect("initial binding exists")
+                .observe_revision(event.revision);
         }
     }
-    hub.start_sync_if_possible();
+    hub.start_sync_if_possible(pane_id);
     let result = snapshot.snapshot.clone();
     let _ = ready_sender.send(Ok(result));
     hub.run(commands);
@@ -704,7 +750,9 @@ where
 struct HubState {
     client: MultiplexedClient,
     bindings: BindingRegistry,
-    binding: BindingState,
+    binding_states: HashMap<PaneId, BindingState>,
+    pending_creates: HashMap<PaneId, PendingCreate>,
+    pending_unbound_updates: HashMap<PaneId, WorkerUpdate>,
     requests: HashMap<RequestId, RequestContext>,
     updates: SyncSender<WorkerUpdate>,
     ui_wake_sender: futures_mpsc::Sender<()>,
@@ -720,8 +768,10 @@ impl HubState {
         while !quit {
             let message = if self.legacy_mode {
                 let timeout = self
-                    .binding
-                    .next_legacy_poll
+                    .binding_states
+                    .values()
+                    .filter_map(|binding| binding.next_legacy_poll)
+                    .min()
                     .map(|deadline| deadline.saturating_duration_since(Instant::now()))
                     .unwrap_or(IPC_IDLE_POLL_INTERVAL);
                 match commands.recv_timeout(timeout) {
@@ -757,64 +807,76 @@ impl HubState {
         }
     }
 
-    fn handle_command(&mut self, command: WorkerCommand) -> bool {
+    fn handle_command(&mut self, command: HubCommand) -> bool {
+        let HubCommand { pane_id, command } = command;
         match command {
-            WorkerCommand::Acknowledge(revision) => self.acknowledge(revision),
+            WorkerCommand::Acknowledge(revision) => self.acknowledge(pane_id, revision),
             WorkerCommand::RequestSnapshot => {
-                self.binding.force_snapshot = true;
-                self.start_sync_if_possible();
+                if let Some(binding) = self.binding_states.get_mut(&pane_id) {
+                    binding.force_snapshot = true;
+                }
+                self.start_sync_if_possible(pane_id);
             }
+            WorkerCommand::CreateSession => self.start_create(pane_id),
+            WorkerCommand::CloseBinding => self.close_binding(pane_id),
+            WorkerCommand::SetVisible(visible) => self.set_visible(pane_id, visible),
             WorkerCommand::Text(text) => self.submit_input(
+                pane_id,
                 MessageKind::TextInputRequest,
                 MessageKind::TextInputResponse,
                 &TextInputRequest {
-                    session_id: self.binding.identity.session_id,
-                    attachment_id: self.binding.identity.attachment_id,
+                    session_id: self.session_id(pane_id),
+                    attachment_id: self.attachment_id(pane_id),
                     text,
                 },
             ),
             WorkerCommand::Key(input) => self.submit_input(
+                pane_id,
                 MessageKind::KeyInputRequest,
                 MessageKind::KeyInputResponse,
                 &KeyInputRequest {
-                    session_id: self.binding.identity.session_id,
-                    attachment_id: self.binding.identity.attachment_id,
+                    session_id: self.session_id(pane_id),
+                    attachment_id: self.attachment_id(pane_id),
                     input,
                 },
             ),
             WorkerCommand::Paste(text) => self.submit_input(
+                pane_id,
                 MessageKind::PasteRequest,
                 MessageKind::PasteResponse,
-                &PasteRequest {
-                    session_id: self.binding.identity.session_id,
-                    attachment_id: self.binding.identity.attachment_id,
+                &terminal_core::PasteRequest {
+                    session_id: self.session_id(pane_id),
+                    attachment_id: self.attachment_id(pane_id),
                     text,
                 },
             ),
             WorkerCommand::Focus(focused) => self.submit_input(
+                pane_id,
                 MessageKind::FocusChangedRequest,
                 MessageKind::FocusChangedResponse,
                 &FocusChangedRequest {
-                    session_id: self.binding.identity.session_id,
-                    attachment_id: self.binding.identity.attachment_id,
+                    session_id: self.session_id(pane_id),
+                    attachment_id: self.attachment_id(pane_id),
                     focused,
                 },
             ),
             WorkerCommand::Mouse(input) => self.submit_input(
+                pane_id,
                 MessageKind::MouseInputRequest,
                 MessageKind::MouseInputResponse,
                 &MouseInputRequest {
-                    session_id: self.binding.identity.session_id,
-                    attachment_id: self.binding.identity.attachment_id,
+                    session_id: self.session_id(pane_id),
+                    attachment_id: self.attachment_id(pane_id),
                     input,
                 },
             ),
             WorkerCommand::Resize(size) => self.submit_input(
+                pane_id,
                 MessageKind::ResizeRequest,
                 MessageKind::ResizeResponse,
                 &terminal_core::ResizeRequest {
-                    session_id: self.binding.identity.session_id,
-                    attachment_id: self.binding.identity.attachment_id,
+                    session_id: self.session_id(pane_id),
+                    attachment_id: self.attachment_id(pane_id),
                     size,
                 },
             ),
@@ -822,19 +884,53 @@ impl HubState {
         false
     }
 
+    fn session_id(&self, pane_id: PaneId) -> SessionId {
+        self.binding_states
+            .get(&pane_id)
+            .map(|binding| binding.identity.session_id)
+            .unwrap_or_default()
+    }
+
+    fn attachment_id(&self, pane_id: PaneId) -> terminal_core::AttachmentId {
+        self.binding_states
+            .get(&pane_id)
+            .map(|binding| binding.identity.attachment_id)
+            .unwrap_or(terminal_core::AttachmentId(0))
+    }
+
     fn submit_input<T: serde::Serialize>(
         &mut self,
+        pane_id: PaneId,
         request_kind: MessageKind,
         expected_response: MessageKind,
         request: &T,
     ) {
+        let Some(identity) = self
+            .binding_states
+            .get(&pane_id)
+            .map(|binding| binding.identity)
+        else {
+            return;
+        };
         let context = RequestContext {
-            identity: self.binding.identity,
+            pane_id,
+            identity: Some(identity),
             operation: RequestOperation::Input,
             expected_response,
         };
-        if self.submit(request_kind, request, context).is_err() {
-            self.publish_error("daemon input request could not be submitted".to_owned());
+        match self.submit(request_kind, request, context) {
+            Ok(request_id) => {
+                if self.counters.is_enabled() && request_kind == MessageKind::PasteRequest {
+                    eprintln!(
+                        "TERMSTEAD_PASTEREQUEST_TARGET request={request_id:?} pane_id={pane_id:?} session={} attachment={}",
+                        identity.session_id, identity.attachment_id.0,
+                    );
+                }
+            }
+            Err(error) => self.publish_error(
+                pane_id,
+                format!("daemon input request could not be submitted: {error}"),
+            ),
         }
     }
 
@@ -849,64 +945,224 @@ impl HubState {
         Ok(request_id)
     }
 
-    fn start_sync_if_possible(&mut self) {
-        if !self.sync_enabled || !self.binding.can_start_sync() {
-            return;
-        }
-        if self
-            .binding
-            .next_legacy_poll
-            .is_some_and(|deadline| Instant::now() < deadline)
+    fn start_create(&mut self, pane_id: PaneId) {
+        if self.binding_states.contains_key(&pane_id) || self.pending_creates.contains_key(&pane_id)
         {
             return;
         }
-        if !self.binding.force_snapshot
-            && self.binding.newest_desired_revision <= self.binding.applied_revision
-            && !self.legacy_mode
-        {
+        self.pending_creates.insert(
+            pane_id,
+            PendingCreate {
+                generation: 1,
+                session_id: None,
+                attachment_id: None,
+                cancelled: false,
+                visible: false,
+                control_acquired: false,
+            },
+        );
+        let request = CreateSessionRequest {
+            cwd: None,
+            shell: None,
+            argv: Vec::new(),
+            size: GridSize::default(),
+        };
+        let context = RequestContext {
+            pane_id,
+            identity: None,
+            operation: RequestOperation::CreateSession,
+            expected_response: MessageKind::CreateSessionResponse,
+        };
+        if let Err(error) = self.submit(MessageKind::CreateSessionRequest, &request, context) {
+            self.fail_pending_create(
+                pane_id,
+                format!("failed to create terminal session: {error}"),
+            );
+        }
+    }
+
+    fn set_visible(&mut self, pane_id: PaneId, visible: bool) {
+        if let Some(pending) = self.pending_creates.get_mut(&pane_id) {
+            pending.visible = visible;
+        }
+        if let Some(binding) = self.binding_states.get_mut(&pane_id) {
+            if self.counters.is_enabled() {
+                eprintln!(
+                    "TERMSTEAD_TAB_VISIBILITY pane={:?} session={} visible={visible}",
+                    pane_id, binding.identity.session_id
+                );
+            }
+            binding.visible = visible;
+            if !visible {
+                if let Some(request_id) = binding.sync_in_flight.take() {
+                    self.client.cancel(request_id);
+                    self.requests.remove(&request_id);
+                }
+                binding.awaiting_ui_ack = None;
+                binding.pending_update = None;
+                binding.next_legacy_poll = None;
+            } else if self.legacy_mode {
+                binding.next_legacy_poll = Some(Instant::now());
+            }
+        }
+        if visible {
+            self.start_sync_if_possible(pane_id);
+        }
+    }
+
+    fn close_binding(&mut self, pane_id: PaneId) {
+        if let Some(pending) = self.pending_creates.get_mut(&pane_id) {
+            pending.cancelled = true;
             return;
         }
-        if self.binding.force_snapshot {
-            let request = SnapshotRequest {
-                session_id: self.binding.identity.session_id,
-                attachment_id: self.binding.identity.attachment_id,
+        let Some(binding) = self.binding_states.remove(&pane_id) else {
+            return;
+        };
+        if self.counters.is_enabled() {
+            eprintln!(
+                "TERMSTEAD_TAB_DETACH pane={:?} session={} attachment={:?}",
+                pane_id, binding.identity.session_id, binding.identity.attachment_id
+            );
+        }
+        let request_ids = self
+            .requests
+            .iter()
+            .filter_map(|(request_id, context)| (context.pane_id == pane_id).then_some(*request_id))
+            .collect::<Vec<_>>();
+        for request_id in request_ids {
+            self.client.cancel(request_id);
+            self.requests.remove(&request_id);
+        }
+        self.bindings.remove(binding.identity);
+        self.submit_cleanup(binding.identity, true);
+    }
+
+    fn submit_cleanup(&mut self, identity: BindingIdentity, release: bool) {
+        if release {
+            let request = terminal_core::ReleaseControlRequest {
+                session_id: identity.session_id,
+                attachment_id: identity.attachment_id,
             };
             let context = RequestContext {
-                identity: self.binding.identity,
+                pane_id: identity.pane_id,
+                identity: Some(identity),
+                operation: RequestOperation::Cleanup,
+                expected_response: MessageKind::ReleaseControlResponse,
+            };
+            let _ = self.submit(MessageKind::ReleaseControlRequest, &request, context);
+        }
+        let request = terminal_core::DetachSessionRequest {
+            session_id: identity.session_id,
+            attachment_id: identity.attachment_id,
+        };
+        let context = RequestContext {
+            pane_id: identity.pane_id,
+            identity: Some(identity),
+            operation: RequestOperation::Cleanup,
+            expected_response: MessageKind::DetachSessionResponse,
+        };
+        let _ = self.submit(MessageKind::DetachSessionRequest, &request, context);
+    }
+
+    fn start_sync_if_possible(&mut self, pane_id: PaneId) {
+        if !self.sync_enabled {
+            return;
+        }
+        let Some(binding) = self.binding_states.get(&pane_id) else {
+            return;
+        };
+        if !binding.can_start_sync()
+            || binding
+                .next_legacy_poll
+                .is_some_and(|deadline| Instant::now() < deadline)
+            || (!binding.force_snapshot
+                && binding.newest_desired_revision <= binding.applied_revision
+                && !self.legacy_mode)
+        {
+            return;
+        }
+        let identity = binding.identity;
+        let force_snapshot = binding.force_snapshot;
+        let applied_revision = binding.applied_revision;
+        if force_snapshot {
+            let request = SnapshotRequest {
+                session_id: identity.session_id,
+                attachment_id: identity.attachment_id,
+            };
+            let context = RequestContext {
+                pane_id,
+                identity: Some(identity),
                 operation: RequestOperation::Snapshot,
                 expected_response: MessageKind::SnapshotResponse,
             };
             match self.submit(MessageKind::SnapshotRequest, &request, context) {
-                Ok(request_id) => self.binding.sync_in_flight = Some(request_id),
-                Err(error) => self.publish_error(format!("snapshot request failed: {error}")),
+                Ok(request_id) => {
+                    if let Some(binding) = self.binding_states.get_mut(&pane_id) {
+                        binding.sync_in_flight = Some(request_id);
+                        binding.force_snapshot = false;
+                    }
+                    self.counters.for_pane(pane_id).snapshot_request();
+                    if self.counters.is_enabled() {
+                        eprintln!(
+                            "TERMSTEAD_TAB_SYNC pane={:?} session={} kind=snapshot from_revision={} request={:?}",
+                            pane_id, identity.session_id, applied_revision.0, request_id
+                        );
+                    }
+                }
+                Err(error) => {
+                    self.publish_error(pane_id, format!("snapshot request failed: {error}"))
+                }
             }
-            self.binding.force_snapshot = false;
         } else {
             let request = RequestDeltasRequest {
-                session_id: self.binding.identity.session_id,
-                attachment_id: self.binding.identity.attachment_id,
-                from_revision: self.binding.applied_revision,
+                session_id: identity.session_id,
+                attachment_id: identity.attachment_id,
+                from_revision: applied_revision,
             };
             let context = RequestContext {
-                identity: self.binding.identity,
+                pane_id,
+                identity: Some(identity),
                 operation: RequestOperation::Deltas,
                 expected_response: MessageKind::RequestDeltasResponse,
             };
             match self.submit(MessageKind::RequestDeltasRequest, &request, context) {
                 Ok(request_id) => {
-                    self.binding.sync_in_flight = Some(request_id);
-                    self.counters.ipc_delta_request();
+                    if let Some(binding) = self.binding_states.get_mut(&pane_id) {
+                        binding.sync_in_flight = Some(request_id);
+                    }
+                    self.counters.for_pane(pane_id).ipc_delta_request();
+                    if self.counters.is_enabled() {
+                        eprintln!(
+                            "TERMSTEAD_TAB_SYNC pane={:?} session={} kind=deltas from_revision={} request={:?}",
+                            pane_id, identity.session_id, applied_revision.0, request_id
+                        );
+                    }
                 }
-                Err(error) => self.publish_error(format!("delta request failed: {error}")),
+                Err(error) => self.publish_error(pane_id, format!("delta request failed: {error}")),
             }
         }
     }
 
     fn legacy_tick(&mut self) {
         self.counters.legacy_polling_tick();
-        self.binding.next_legacy_poll = Some(Instant::now());
-        self.start_sync_if_possible();
-        self.binding.next_legacy_poll = Some(Instant::now() + IPC_IDLE_POLL_INTERVAL);
+        let panes = self
+            .binding_states
+            .iter_mut()
+            .filter_map(|(pane_id, binding)| {
+                if binding.visible {
+                    binding.next_legacy_poll = Some(Instant::now());
+                    Some(*pane_id)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        for pane_id in panes {
+            self.start_sync_if_possible(pane_id);
+            if let Some(binding) = self.binding_states.get_mut(&pane_id) {
+                binding.next_legacy_poll = Some(Instant::now() + IPC_IDLE_POLL_INTERVAL);
+            }
+        }
     }
 
     fn process_transport(&mut self) -> bool {
@@ -915,22 +1171,31 @@ impl HubState {
             events,
             disconnected,
         } = self.client.drain();
+        let mut sync_panes = Vec::new();
         for event in events {
             match event {
                 InboundEvent::RenderReady(RenderReadyEvent {
                     session_id,
                     revision,
-                }) if session_id == self.binding.identity.session_id => {
-                    self.binding.observe_revision(revision);
-                    self.start_sync_if_possible();
+                }) => {
+                    if let Some(identity) = self.bindings.by_session.get(&session_id).copied()
+                        && let Some(binding) = self.binding_states.get_mut(&identity.pane_id)
+                    {
+                        binding.observe_revision(revision);
+                        if binding.visible {
+                            sync_panes.push(identity.pane_id);
+                        }
+                    }
                 }
-                InboundEvent::RenderReady(_) => {}
                 InboundEvent::Ordered { kind, body } => {
-                    if let Err(error) = self.handle_ordered_event(kind, &body) {
-                        self.publish_error(error);
+                    if let Some(pane_id) = self.handle_ordered_event(kind, &body) {
+                        sync_panes.push(pane_id);
                     }
                 }
             }
+        }
+        for pane_id in sync_panes {
+            self.start_sync_if_possible(pane_id);
         }
         for response in responses {
             self.handle_response(response.request_id, response.kind, &response.body);
@@ -942,39 +1207,60 @@ impl HubState {
         false
     }
 
-    fn handle_ordered_event(&mut self, kind: MessageKind, body: &[u8]) -> Result<(), String> {
-        match kind {
+    fn handle_ordered_event(&mut self, kind: MessageKind, body: &[u8]) -> Option<PaneId> {
+        let (session_id, revision, title) = match kind {
             MessageKind::TitleChangedEvent => {
                 let event: terminal_core::TitleChangedEvent =
-                    terminal_ipc::decode_body(body).map_err(|error| error.to_string())?;
-                self.binding.observe_revision(event.revision);
+                    terminal_ipc::decode_body(body).ok()?;
+                (event.session_id, event.revision, Some(event.title))
             }
             MessageKind::ChildExitedEvent => {
                 let event: terminal_core::ChildExitedEvent =
-                    terminal_ipc::decode_body(body).map_err(|error| error.to_string())?;
-                self.binding.observe_revision(event.revision);
+                    terminal_ipc::decode_body(body).ok()?;
+                (event.session_id, event.revision, None)
             }
             MessageKind::BellEvent => {
-                let event: terminal_core::BellEvent =
-                    terminal_ipc::decode_body(body).map_err(|error| error.to_string())?;
-                self.binding.observe_revision(event.revision);
+                let event: terminal_core::BellEvent = terminal_ipc::decode_body(body).ok()?;
+                (event.session_id, event.revision, None)
             }
-            MessageKind::RenderDeltaEvent => {
-                // Kind 53 remains a compatibility event. It is a wake hint only
-                // here; the journal response remains authoritative.
-            }
-            _ => return Err(format!("unexpected ordered daemon event {kind:?}")),
+            MessageKind::RenderDeltaEvent => return None,
+            _ => return None,
+        };
+        let identity = self.bindings.by_session.get(&session_id).copied()?;
+        let visible = self
+            .binding_states
+            .get_mut(&identity.pane_id)
+            .map(|binding| {
+                binding.observe_revision(revision);
+                binding.visible
+            })?;
+        if let Some(title) = title {
+            self.publish_update(
+                identity.pane_id,
+                WorkerUpdate::Title {
+                    pane_id: identity.pane_id,
+                    title,
+                },
+                None,
+                true,
+            );
         }
-        self.start_sync_if_possible();
-        Ok(())
+        visible.then_some(identity.pane_id)
     }
 
     fn handle_response(&mut self, request_id: RequestId, kind: MessageKind, body: &[u8]) {
         let Some(context) = self.requests.remove(&request_id) else {
             return;
         };
-        if !self.bindings.matches(context.identity)
-            || !context.identity.matches(self.binding.identity)
+        if context.operation == RequestOperation::Cleanup {
+            return;
+        }
+        if let Some(identity) = context.identity
+            && (!self.bindings.matches(identity)
+                || self
+                    .binding_states
+                    .get(&context.pane_id)
+                    .is_none_or(|binding| !binding.identity.matches(identity)))
         {
             return;
         }
@@ -982,42 +1268,206 @@ impl HubState {
             let message = terminal_ipc::decode_body::<terminal_core::ErrorResponse>(body)
                 .map(|error| format!("{}: {}", error.code, error.message))
                 .unwrap_or_else(|error| error.to_string());
-            if self.binding.sync_in_flight == Some(request_id) {
-                self.binding.sync_in_flight = None;
-            }
-            self.publish_error(message);
+            self.handle_request_error(context, message);
             return;
         }
         if kind != context.expected_response {
-            let error = format!(
-                "daemon returned {kind:?}; expected {:?}",
-                context.expected_response
+            self.handle_request_error(
+                context,
+                format!(
+                    "daemon returned {kind:?}; expected {:?}",
+                    context.expected_response
+                ),
             );
-            if self.binding.sync_in_flight == Some(request_id) {
-                self.binding.sync_in_flight = None;
-            }
-            self.publish_disconnected(error);
             return;
         }
         match context.operation {
+            RequestOperation::CreateSession => {
+                let response: CreateSessionResponse = match terminal_ipc::decode_body(body) {
+                    Ok(response) => response,
+                    Err(error) => {
+                        self.fail_pending_create(context.pane_id, error.to_string());
+                        return;
+                    }
+                };
+                let Some(pending) = self.pending_creates.get_mut(&context.pane_id) else {
+                    return;
+                };
+                pending.session_id = Some(response.session_id);
+                let request = AttachSessionRequest {
+                    session_id: response.session_id,
+                };
+                let attach_context = RequestContext {
+                    pane_id: context.pane_id,
+                    identity: None,
+                    operation: RequestOperation::AttachSession,
+                    expected_response: MessageKind::AttachSessionResponse,
+                };
+                if let Err(error) =
+                    self.submit(MessageKind::AttachSessionRequest, &request, attach_context)
+                {
+                    self.fail_pending_create(context.pane_id, error.to_string());
+                }
+            }
+            RequestOperation::AttachSession => {
+                let response: AttachSessionResponse = match terminal_ipc::decode_body(body) {
+                    Ok(response) => response,
+                    Err(error) => {
+                        self.fail_pending_create(context.pane_id, error.to_string());
+                        return;
+                    }
+                };
+                let cancelled = self
+                    .pending_creates
+                    .get(&context.pane_id)
+                    .is_none_or(|pending| pending.cancelled);
+                if cancelled {
+                    self.submit_pending_detach(context.pane_id, response.attachment_id, false);
+                    self.pending_creates.remove(&context.pane_id);
+                    return;
+                }
+                if let Some(pending) = self.pending_creates.get_mut(&context.pane_id) {
+                    pending.attachment_id = Some(response.attachment_id);
+                }
+                let request = AcquireControlRequest {
+                    session_id: response.session_id,
+                    attachment_id: response.attachment_id,
+                };
+                let acquire_context = RequestContext {
+                    pane_id: context.pane_id,
+                    identity: None,
+                    operation: RequestOperation::AcquireControl,
+                    expected_response: MessageKind::AcquireControlResponse,
+                };
+                if let Err(error) = self.submit(
+                    MessageKind::AcquireControlRequest,
+                    &request,
+                    acquire_context,
+                ) {
+                    self.fail_pending_create(context.pane_id, error.to_string());
+                }
+            }
+            RequestOperation::AcquireControl => {
+                let response: AcquireControlResponse = match terminal_ipc::decode_body(body) {
+                    Ok(response) => response,
+                    Err(error) => {
+                        self.fail_pending_create(context.pane_id, error.to_string());
+                        return;
+                    }
+                };
+                let Some(pending) = self.pending_creates.get(&context.pane_id) else {
+                    return;
+                };
+                if pending.cancelled {
+                    self.submit_pending_detach(context.pane_id, response.attachment_id, true);
+                    self.pending_creates.remove(&context.pane_id);
+                    return;
+                }
+                let identity = BindingIdentity {
+                    pane_id: context.pane_id,
+                    session_id: pending
+                        .session_id
+                        .expect("create response precedes acquire"),
+                    attachment_id: response.attachment_id,
+                    generation: pending.generation,
+                };
+                if let Err(error) = self.bindings.register_editable(identity) {
+                    self.fail_pending_create(
+                        context.pane_id,
+                        format!("binding rejected: {error:?}"),
+                    );
+                    return;
+                }
+                let legacy_mode = self.legacy_mode;
+                let visible = pending.visible;
+                self.binding_states.insert(
+                    context.pane_id,
+                    BindingState {
+                        visible,
+                        ..BindingState::new(identity, Revision(0), legacy_mode)
+                    },
+                );
+                if self.counters.is_enabled() {
+                    eprintln!(
+                        "TERMSTEAD_TAB_BINDING pane={:?} session={} attachment={:?} generation={} visible={visible}",
+                        identity.pane_id,
+                        identity.session_id,
+                        identity.attachment_id,
+                        identity.generation,
+                    );
+                }
+                if let Some(pending) = self.pending_creates.get_mut(&context.pane_id) {
+                    pending.control_acquired = true;
+                }
+                let request = SnapshotRequest {
+                    session_id: identity.session_id,
+                    attachment_id: identity.attachment_id,
+                };
+                let snapshot_context = RequestContext {
+                    pane_id: context.pane_id,
+                    identity: Some(identity),
+                    operation: RequestOperation::InitialSnapshot,
+                    expected_response: MessageKind::SnapshotResponse,
+                };
+                match self.submit(MessageKind::SnapshotRequest, &request, snapshot_context) {
+                    Ok(_) => self.counters.for_pane(context.pane_id).snapshot_request(),
+                    Err(error) => self.fail_pending_create(context.pane_id, error.to_string()),
+                }
+            }
+            RequestOperation::InitialSnapshot => {
+                let response: SnapshotResponse = match terminal_ipc::decode_body(body) {
+                    Ok(response) => response,
+                    Err(error) => {
+                        self.fail_pending_create(context.pane_id, error.to_string());
+                        return;
+                    }
+                };
+                if self.pending_creates.remove(&context.pane_id).is_some() {
+                    self.publish_update(
+                        context.pane_id,
+                        WorkerUpdate::BindingReady {
+                            pane_id: context.pane_id,
+                            snapshot: response.snapshot.clone(),
+                        },
+                        Some(response.snapshot.revision),
+                        true,
+                    );
+                }
+            }
             RequestOperation::Input => {
                 if let Err(error) = validate_input_response(context.expected_response, body) {
-                    self.publish_error(error.to_string());
+                    self.publish_error(context.pane_id, error);
                 }
             }
             RequestOperation::Snapshot => {
-                self.binding.sync_in_flight = None;
+                self.finish_sync(context.pane_id, request_id);
                 match terminal_ipc::decode_body::<SnapshotResponse>(body) {
-                    Ok(response) => self.publish_update(
-                        WorkerUpdate::Snapshot(response.snapshot.clone()),
-                        response.snapshot.revision,
-                    ),
-                    Err(error) => self.publish_error(error.to_string()),
+                    Ok(response) => {
+                        let visible = self
+                            .binding_states
+                            .get(&context.pane_id)
+                            .is_some_and(|binding| binding.visible);
+                        if visible {
+                            self.publish_update(
+                                context.pane_id,
+                                WorkerUpdate::Snapshot {
+                                    pane_id: context.pane_id,
+                                    snapshot: response.snapshot.clone(),
+                                },
+                                Some(response.snapshot.revision),
+                                false,
+                            );
+                        } else if let Some(binding) = self.binding_states.get_mut(&context.pane_id)
+                        {
+                            binding.observe_revision(response.snapshot.revision);
+                        }
+                    }
+                    Err(error) => self.publish_error(context.pane_id, error.to_string()),
                 }
             }
             RequestOperation::Deltas => {
-                self.binding.sync_in_flight = None;
-                self.counters.ipc_delta_response();
+                self.finish_sync(context.pane_id, request_id);
+                self.counters.for_pane(context.pane_id).ipc_delta_response();
                 match terminal_ipc::decode_body::<DeltaSyncResponse>(body) {
                     Ok(DeltaSyncResponse::Deltas {
                         deltas,
@@ -1027,35 +1477,146 @@ impl HubState {
                             .last()
                             .map(|delta| delta.new_revision)
                             .unwrap_or(current_revision);
-                        self.binding.observe_revision(current_revision);
-                        if target > self.binding.applied_revision {
+                        if self
+                            .binding_states
+                            .get(&context.pane_id)
+                            .is_some_and(|binding| {
+                                binding.visible && target > binding.applied_revision
+                            })
+                        {
                             self.publish_update(
+                                context.pane_id,
                                 WorkerUpdate::Deltas {
+                                    pane_id: context.pane_id,
                                     deltas,
                                     current_revision,
                                 },
-                                target,
+                                Some(target),
+                                false,
                             );
                         } else {
-                            self.start_sync_if_possible();
+                            if let Some(binding) = self.binding_states.get_mut(&context.pane_id) {
+                                binding.observe_revision(current_revision);
+                            }
+                            self.start_sync_if_possible(context.pane_id);
                         }
                     }
                     Ok(DeltaSyncResponse::SnapshotRequired { current_revision }) => {
-                        self.binding.observe_revision(current_revision);
-                        self.binding.force_snapshot = true;
-                        self.start_sync_if_possible();
+                        if let Some(binding) = self.binding_states.get_mut(&context.pane_id) {
+                            binding.observe_revision(current_revision);
+                            binding.force_snapshot = true;
+                        }
+                        self.start_sync_if_possible(context.pane_id);
                     }
-                    Err(error) => self.publish_error(error.to_string()),
+                    Err(error) => self.publish_error(context.pane_id, error.to_string()),
                 }
             }
+            RequestOperation::Cleanup => {}
         }
     }
 
-    fn publish_update(&mut self, update: WorkerUpdate, target_revision: Revision) {
+    fn finish_sync(&mut self, pane_id: PaneId, request_id: RequestId) {
+        if let Some(binding) = self.binding_states.get_mut(&pane_id)
+            && binding.sync_in_flight == Some(request_id)
+        {
+            binding.sync_in_flight = None;
+        }
+    }
+
+    fn handle_request_error(&mut self, context: RequestContext, error: String) {
+        match context.operation {
+            RequestOperation::CreateSession
+            | RequestOperation::AttachSession
+            | RequestOperation::AcquireControl
+            | RequestOperation::InitialSnapshot => self.fail_pending_create(context.pane_id, error),
+            RequestOperation::Snapshot | RequestOperation::Deltas => {
+                self.finish_sync_for_pane(context.pane_id);
+                self.publish_error(context.pane_id, error);
+            }
+            RequestOperation::Input => self.publish_error(context.pane_id, error),
+            RequestOperation::Cleanup => {}
+        }
+    }
+
+    fn finish_sync_for_pane(&mut self, pane_id: PaneId) {
+        if let Some(binding) = self.binding_states.get_mut(&pane_id) {
+            binding.sync_in_flight = None;
+        }
+    }
+
+    fn fail_pending_create(&mut self, pane_id: PaneId, error: String) {
+        let Some(pending) = self.pending_creates.remove(&pane_id) else {
+            return;
+        };
+        if let Some(identity) = self
+            .binding_states
+            .remove(&pane_id)
+            .map(|binding| binding.identity)
+        {
+            self.bindings.remove(identity);
+            self.submit_cleanup(identity, pending.control_acquired);
+        } else if let (Some(session_id), Some(attachment_id)) =
+            (pending.session_id, pending.attachment_id)
+        {
+            let identity = BindingIdentity {
+                pane_id,
+                session_id,
+                attachment_id,
+                generation: pending.generation,
+            };
+            self.submit_cleanup(identity, pending.control_acquired);
+        }
+        if !pending.cancelled {
+            self.publish_unbound_update(WorkerUpdate::BindingFailed { pane_id, error });
+        }
+    }
+
+    fn submit_pending_detach(
+        &mut self,
+        pane_id: PaneId,
+        attachment_id: terminal_core::AttachmentId,
+        release: bool,
+    ) {
+        let Some(pending) = self.pending_creates.get(&pane_id) else {
+            return;
+        };
+        let Some(session_id) = pending.session_id else {
+            return;
+        };
+        self.submit_cleanup(
+            BindingIdentity {
+                pane_id,
+                session_id,
+                attachment_id,
+                generation: pending.generation,
+            },
+            release,
+        );
+    }
+
+    fn publish_update(
+        &mut self,
+        pane_id: PaneId,
+        update: WorkerUpdate,
+        target_revision: Option<Revision>,
+        force_delivery: bool,
+    ) {
+        if !force_delivery
+            && self
+                .binding_states
+                .get(&pane_id)
+                .is_none_or(|binding| !binding.visible)
+        {
+            return;
+        }
         match self.updates.try_send(update) {
             Ok(()) => {
-                self.binding.awaiting_ui_ack = Some(target_revision);
-                self.counters.ipc_ui_notification();
+                if let Some(target_revision) = target_revision
+                    && let Some(binding) = self.binding_states.get_mut(&pane_id)
+                {
+                    binding.awaiting_ui_ack = Some(target_revision);
+                }
+                self.counters.for_pane(pane_id).ipc_ui_notification();
                 if let Err(error) = self.ui_wake_sender.try_send(())
                     && error.is_disconnected()
                 {
@@ -1063,7 +1624,11 @@ impl HubState {
                 }
             }
             Err(TrySendError::Full(update)) => {
-                self.binding.pending_update = Some(update);
+                if let Some(binding) = self.binding_states.get_mut(&pane_id) {
+                    retain_pending_update(binding, update, target_revision);
+                } else {
+                    self.pending_unbound_updates.insert(pane_id, update);
+                }
             }
             Err(TrySendError::Disconnected(_)) => {
                 self.pending_disconnect = true;
@@ -1071,70 +1636,146 @@ impl HubState {
         }
     }
 
-    fn try_publish_pending_update(&mut self) {
-        let Some(update) = self.binding.pending_update.take() else {
+    fn publish_unbound_update(&mut self, update: WorkerUpdate) {
+        let Some(pane_id) = update.pane_id() else {
+            self.pending_disconnect = true;
             return;
         };
-        let target_revision = match &update {
-            WorkerUpdate::Snapshot(snapshot) => snapshot.revision,
-            WorkerUpdate::Deltas {
-                deltas,
-                current_revision,
-            } => deltas
-                .last()
-                .map(|delta| delta.new_revision)
-                .unwrap_or(*current_revision),
-            WorkerUpdate::Error(_) | WorkerUpdate::Disconnected(_) => self.binding.applied_revision,
-        };
-        self.publish_update(update, target_revision);
-    }
-
-    fn acknowledge(&mut self, revision: Revision) {
-        if self.binding.acknowledge_ui(revision) {
-            self.start_sync_if_possible();
-        }
-    }
-
-    fn publish_error(&mut self, error: String) {
-        if self.updates.try_send(WorkerUpdate::Error(error)).is_err() {
-            self.pending_disconnect = true;
-        } else {
-            self.counters.ipc_ui_notification();
-            if let Err(error) = self.ui_wake_sender.try_send(())
-                && error.is_disconnected()
-            {
-                self.pending_disconnect = true;
+        match self.updates.try_send(update) {
+            Ok(()) => {
+                self.counters.for_pane(pane_id).ipc_ui_notification();
+                let _ = self.ui_wake_sender.try_send(());
             }
+            Err(TrySendError::Full(update)) => {
+                self.pending_unbound_updates.insert(pane_id, update);
+            }
+            Err(TrySendError::Disconnected(_)) => self.pending_disconnect = true,
         }
+    }
+
+    fn try_publish_pending_update(&mut self) {
+        if let Some((&pane_id, update)) = self
+            .pending_unbound_updates
+            .iter()
+            .next()
+            .map(|(pane_id, update)| (pane_id, update.clone()))
+        {
+            self.pending_unbound_updates.remove(&pane_id);
+            self.publish_unbound_update(update);
+            return;
+        }
+        let Some(pane_id) = self
+            .binding_states
+            .iter()
+            .find_map(|(pane_id, binding)| binding.pending_update.is_some().then_some(*pane_id))
+        else {
+            return;
+        };
+        let Some(update) = self
+            .binding_states
+            .get_mut(&pane_id)
+            .and_then(|binding| binding.pending_update.take())
+        else {
+            return;
+        };
+        let target_revision = update_revision(&update);
+        let force = matches!(
+            update,
+            WorkerUpdate::BindingReady { .. } | WorkerUpdate::Title { .. }
+        );
+        self.publish_update(pane_id, update, target_revision, force);
+        if target_revision.is_none() {
+            self.start_sync_if_possible(pane_id);
+        }
+    }
+
+    fn acknowledge(&mut self, pane_id: PaneId, revision: Revision) {
+        if let Some(binding) = self.binding_states.get_mut(&pane_id)
+            && binding.acknowledge_ui(revision)
+        {
+            self.start_sync_if_possible(pane_id);
+        }
+    }
+
+    fn publish_error(&mut self, pane_id: PaneId, error: String) {
+        self.publish_update(pane_id, WorkerUpdate::Error { pane_id, error }, None, true);
     }
 
     fn publish_disconnected(&mut self, error: String) {
-        if self
-            .updates
-            .try_send(WorkerUpdate::Disconnected(error))
-            .is_ok()
-        {
+        let update = WorkerUpdate::Disconnected {
+            pane_id: None,
+            error,
+        };
+        if self.updates.try_send(update).is_ok() {
             let _ = self.ui_wake_sender.try_send(());
         }
         self.pending_disconnect = true;
     }
 
     fn shutdown_transport(&mut self) {
-        let release = terminal_core::ReleaseControlRequest {
-            session_id: self.binding.identity.session_id,
-            attachment_id: self.binding.identity.attachment_id,
-        };
-        let detach = terminal_core::DetachSessionRequest {
-            session_id: self.binding.identity.session_id,
-            attachment_id: self.binding.identity.attachment_id,
-        };
-        let _ = self
-            .client
-            .submit(MessageKind::ReleaseControlRequest, &release);
-        let _ = self
-            .client
-            .submit(MessageKind::DetachSessionRequest, &detach);
+        let identities = self
+            .binding_states
+            .values()
+            .map(|binding| binding.identity)
+            .collect::<Vec<_>>();
+        for identity in identities {
+            self.submit_cleanup(identity, true);
+        }
         self.client.shutdown();
+    }
+}
+
+fn update_revision(update: &WorkerUpdate) -> Option<Revision> {
+    match update {
+        WorkerUpdate::BindingReady { snapshot, .. } | WorkerUpdate::Snapshot { snapshot, .. } => {
+            Some(snapshot.revision)
+        }
+        WorkerUpdate::Deltas {
+            deltas,
+            current_revision,
+            ..
+        } => Some(
+            deltas
+                .last()
+                .map(|delta| delta.new_revision)
+                .unwrap_or(*current_revision),
+        ),
+        WorkerUpdate::Title { .. }
+        | WorkerUpdate::Error { .. }
+        | WorkerUpdate::BindingFailed { .. }
+        | WorkerUpdate::Disconnected { .. } => None,
+    }
+}
+
+fn retain_pending_update(
+    binding: &mut BindingState,
+    update: WorkerUpdate,
+    target_revision: Option<Revision>,
+) {
+    if let Some(target_revision) = target_revision {
+        binding.newest_desired_revision = binding.newest_desired_revision.max(target_revision);
+    }
+    let pending_is_authoritative = binding
+        .pending_update
+        .as_ref()
+        .and_then(update_revision)
+        .is_some();
+    if !pending_is_authoritative {
+        binding.pending_update = Some(update);
+    }
+}
+
+impl WorkerUpdate {
+    fn pane_id(&self) -> Option<PaneId> {
+        match self {
+            Self::BindingReady { pane_id, .. }
+            | Self::Snapshot { pane_id, .. }
+            | Self::Deltas { pane_id, .. }
+            | Self::Title { pane_id, .. }
+            | Self::Error { pane_id, .. }
+            | Self::BindingFailed { pane_id, .. } => Some(*pane_id),
+            Self::Disconnected { pane_id, .. } => *pane_id,
+        }
     }
 }
 
@@ -1161,6 +1802,9 @@ fn command_name(command: &WorkerCommand) -> &'static str {
     match command {
         WorkerCommand::Acknowledge(_) => "acknowledge",
         WorkerCommand::RequestSnapshot => "request_snapshot",
+        WorkerCommand::CreateSession => "create_session",
+        WorkerCommand::CloseBinding => "close_binding",
+        WorkerCommand::SetVisible(_) => "set_visible",
         WorkerCommand::Text(_) => "text",
         WorkerCommand::Key(_) => "key",
         WorkerCommand::Paste(_) => "paste",
@@ -1243,7 +1887,12 @@ mod tests {
         let mut hub = HubState {
             client,
             bindings,
-            binding: BindingState::new(identity, Revision(1), false),
+            binding_states: HashMap::from([(
+                identity.pane_id,
+                BindingState::new(identity, Revision(1), false),
+            )]),
+            pending_creates: HashMap::new(),
+            pending_unbound_updates: HashMap::new(),
             requests: HashMap::new(),
             updates,
             ui_wake_sender,
@@ -1254,8 +1903,14 @@ mod tests {
         };
 
         let started = Instant::now();
-        assert!(!hub.handle_command(WorkerCommand::Text("input while waiting".to_owned())));
-        assert!(!hub.handle_command(WorkerCommand::Resize(GridSize::default())));
+        assert!(!hub.handle_command(HubCommand {
+            pane_id: identity.pane_id,
+            command: WorkerCommand::Text("input while waiting".to_owned()),
+        }));
+        assert!(!hub.handle_command(HubCommand {
+            pane_id: identity.pane_id,
+            command: WorkerCommand::Resize(GridSize::default()),
+        }));
         assert!(
             started.elapsed() < Duration::from_millis(200),
             "command handling waited for a response: {:?}",
@@ -1272,7 +1927,10 @@ mod tests {
     fn transport_wake_is_not_displaced_by_a_full_command_queue() {
         let inbox = Arc::new(HubInbox::new(1));
         inbox
-            .try_send_command(WorkerCommand::Text("queued".to_owned()))
+            .try_send_command(HubCommand {
+                pane_id: PaneId::new(),
+                command: WorkerCommand::Text("queued".to_owned()),
+            })
             .expect("command queue accepts its bounded item");
 
         HubWake(Arc::clone(&inbox))
@@ -1280,9 +1938,13 @@ mod tests {
             .expect("transport wake has a reserved edge-triggered slot");
 
         assert!(matches!(inbox.recv(), HubMessage::TransportReady));
-        assert!(
-            matches!(inbox.recv(), HubMessage::Command(WorkerCommand::Text(text)) if text == "queued")
-        );
+        assert!(matches!(
+            inbox.recv(),
+            HubMessage::Command(HubCommand {
+                command: WorkerCommand::Text(text),
+                ..
+            }) if text == "queued"
+        ));
     }
 
     #[test]
@@ -1309,6 +1971,47 @@ mod tests {
         assert!(binding.awaiting_ui_ack.is_none());
         assert!(binding.can_start_sync());
         assert_eq!(binding.newest_desired_revision, Revision(100));
+    }
+
+    #[test]
+    fn authoritative_pending_update_precedes_status_without_losing_revision() {
+        let identity = BindingIdentity {
+            pane_id: PaneId::new(),
+            session_id: SessionId([11; 16]),
+            attachment_id: terminal_core::AttachmentId(16),
+            generation: 1,
+        };
+        let pane_id = identity.pane_id;
+        let mut binding = BindingState::new(identity, Revision(1), false);
+        binding.pending_update = Some(WorkerUpdate::Title {
+            pane_id,
+            title: "old title".to_owned(),
+        });
+
+        let delta = WorkerUpdate::Deltas {
+            pane_id,
+            deltas: Vec::new(),
+            current_revision: Revision(4),
+        };
+        retain_pending_update(&mut binding, delta, Some(Revision(4)));
+        assert!(matches!(
+            binding.pending_update,
+            Some(WorkerUpdate::Deltas { .. })
+        ));
+        assert_eq!(binding.newest_desired_revision, Revision(4));
+
+        retain_pending_update(
+            &mut binding,
+            WorkerUpdate::Title {
+                pane_id,
+                title: "new title".to_owned(),
+            },
+            None,
+        );
+        assert!(matches!(
+            binding.pending_update,
+            Some(WorkerUpdate::Deltas { .. })
+        ));
     }
 
     #[test]
@@ -1400,6 +2103,26 @@ mod tests {
                 .next_legacy_poll
                 .is_some()
         );
+    }
+
+    #[test]
+    fn hidden_binding_retains_revision_without_becoming_syncable_until_reveal() {
+        let identity = BindingIdentity {
+            pane_id: PaneId::new(),
+            session_id: SessionId([8; 16]),
+            attachment_id: terminal_core::AttachmentId(15),
+            generation: 1,
+        };
+        let mut binding = BindingState::new(identity, Revision(4), false);
+        binding.visible = false;
+        binding.observe_revision(Revision(9));
+
+        assert_eq!(binding.newest_desired_revision, Revision(9));
+        assert!(!binding.can_start_sync());
+
+        binding.visible = true;
+        assert!(binding.can_start_sync());
+        assert!(!binding.force_snapshot);
     }
 
     #[test]
