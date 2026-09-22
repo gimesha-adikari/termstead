@@ -715,3 +715,11 @@ pub struct BellEvent {
     pub session_id: SessionId,
     pub revision: Revision,
 }
+
+/// A bounded, coalescible wake hint for clients that can request authoritative
+/// snapshot or delta state after observing a committed revision.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RenderReadyEvent {
+    pub session_id: SessionId,
+    pub revision: Revision,
+}

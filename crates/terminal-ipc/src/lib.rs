@@ -10,9 +10,17 @@ use serde::de::DeserializeOwned;
 use terminal_core::{ClientHello, DaemonHello, ErrorCode, ErrorResponse};
 use thiserror::Error;
 
+pub mod transport;
+
+pub use transport::{
+    InboundEvent, MultiplexedClient, RequestId, TransportBatch, TransportError, TransportWake,
+    TransportWakeError, TransportWakeSink,
+};
+
 pub const FRAME_MAGIC: u32 = 0x5445_524d;
 pub const PROTOCOL_MAJOR: u16 = 1;
-pub const PROTOCOL_MINOR: u16 = 1;
+pub const PREVIOUS_PROTOCOL_MINOR: u16 = 1;
+pub const PROTOCOL_MINOR: u16 = PREVIOUS_PROTOCOL_MINOR + 1;
 pub const MIN_PROTOCOL_MINOR: u16 = 0;
 pub const MAX_FRAME_BODY: usize = 16 * 1024 * 1024;
 pub const FRAME_HEADER_LEN: usize = 20;
@@ -23,12 +31,15 @@ pub const CAP_SEMANTIC_KEY_INPUT_V1: u64 = 1 << 1;
 pub const CAP_PASTE_V1: u64 = 1 << 2;
 pub const CAP_FOCUS_INPUT_V1: u64 = 1 << 3;
 pub const CAP_MOUSE_INPUT_V1: u64 = 1 << 4;
+pub const CAP_RENDER_READY_EVENTS_V1: u64 = 1 << 5;
 
 pub const CAPABILITIES_V1: u64 = CAP_RENDER_DELTA_V1
     | CAP_SEMANTIC_KEY_INPUT_V1
     | CAP_PASTE_V1
     | CAP_FOCUS_INPUT_V1
     | CAP_MOUSE_INPUT_V1;
+
+pub const CAPABILITIES_V2: u64 = CAPABILITIES_V1 | CAP_RENDER_READY_EVENTS_V1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FrameHeader {
@@ -210,6 +221,7 @@ pub enum MessageKind {
     TitleChangedEvent = 51,
     BellEvent = 52,
     RenderDeltaEvent = 53,
+    RenderReadyEvent = 54,
 }
 
 impl TryFrom<u16> for MessageKind {
@@ -252,6 +264,7 @@ impl TryFrom<u16> for MessageKind {
             51 => Self::TitleChangedEvent,
             52 => Self::BellEvent,
             53 => Self::RenderDeltaEvent,
+            54 => Self::RenderReadyEvent,
             _ => return Err(UnknownMessageKind(value)),
         };
         Ok(kind)
@@ -322,6 +335,8 @@ pub enum ClientError {
         daemon_minor: u16,
         minimum_client_minor: u16,
     },
+    #[error("request id space exhausted for this connection")]
+    RequestIdExhausted,
 }
 
 pub struct Client {
@@ -365,7 +380,7 @@ impl Client {
     }
 
     pub fn handshake(&mut self) -> Result<(), ClientError> {
-        let request_id = self.next_id();
+        let request_id = self.next_id()?;
         let hello = ClientHello {
             protocol_minor: PROTOCOL_MINOR,
             client_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -426,7 +441,7 @@ impl Client {
         response_kind: MessageKind,
         request: &Req,
     ) -> Result<Resp, ClientError> {
-        let request_id = self.next_id();
+        let request_id = self.next_id()?;
         write_message(&mut self.writer, request_kind, request_id, request)?;
 
         loop {
@@ -454,10 +469,13 @@ impl Client {
         }
     }
 
-    fn next_id(&mut self) -> u64 {
+    fn next_id(&mut self) -> Result<u64, ClientError> {
         let id = self.next_request_id;
-        self.next_request_id = self.next_request_id.saturating_add(1).max(1);
-        id
+        if id == 0 || id == u64::MAX {
+            return Err(ClientError::RequestIdExhausted);
+        }
+        self.next_request_id = id + 1;
+        Ok(id)
     }
 }
 
@@ -473,7 +491,7 @@ fn remote_error(body: &[u8]) -> Result<ClientError, ClientError> {
 mod tests {
     use super::*;
     use std::io::Cursor;
-    use terminal_core::ClientHello;
+    use terminal_core::{ClientHello, RenderReadyEvent, Revision, SessionId};
 
     #[test]
     fn frame_header_encoding_and_decoding() {
@@ -604,5 +622,30 @@ mod tests {
         assert_eq!(CAP_MOUSE_INPUT_V1, 1 << 4);
         assert_eq!(CAPABILITIES_V1 & CAP_RENDER_DELTA_V1, CAP_RENDER_DELTA_V1);
         assert_eq!(CAPABILITIES_V1.count_ones(), 5);
+    }
+
+    #[test]
+    fn protocol_minor_increments_without_changing_major() {
+        assert_eq!(PROTOCOL_MAJOR, 1);
+        assert_eq!(PROTOCOL_MINOR, PREVIOUS_PROTOCOL_MINOR + 1);
+        assert_eq!(PREVIOUS_PROTOCOL_MINOR, 1);
+    }
+
+    #[test]
+    fn render_ready_payload_round_trips_and_uses_new_capability_bit() {
+        let event = RenderReadyEvent {
+            session_id: SessionId([9; 16]),
+            revision: Revision(123),
+        };
+        let encoded = encode_body(&event).unwrap();
+        assert_eq!(decode_body::<RenderReadyEvent>(&encoded).unwrap(), event);
+        assert_eq!(CAP_RENDER_READY_EVENTS_V1, 1 << 5);
+        assert_eq!(
+            CAPABILITIES_V2,
+            CAPABILITIES_V1 | CAP_RENDER_READY_EVENTS_V1
+        );
+        assert_eq!(CAPABILITIES_V1 & CAP_RENDER_READY_EVENTS_V1, 0);
+        assert_eq!(MessageKind::RenderDeltaEvent as u16, 53);
+        assert_eq!(MessageKind::RenderReadyEvent as u16, 54);
     }
 }

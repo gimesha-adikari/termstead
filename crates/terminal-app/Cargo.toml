@@ -15,7 +15,9 @@ clipboard-test-support = ["wayland", "gpui/clipboard-test-support"]
 
 [dependencies]
 clap.workspace = true
+futures.workspace = true
 gpui = { version = "=0.2.2", default-features = false }
+serde.workspace = true
 terminal-core = { path = "../terminal-core" }
 terminal-ipc = { path = "../terminal-ipc" }
 termstead-terminal-render = {

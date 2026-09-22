@@ -7893,8 +7893,10 @@ name = "terminal-app"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "futures",
  "gpui",
  "libc",
+ "serde",
  "terminal-core",
  "terminal-ipc",
  "terminal-render",
