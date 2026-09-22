@@ -637,6 +637,7 @@ fn initialize_session(
         },
     )
     .map_err(|error| format!("failed to obtain the initial terminal snapshot: {error}"))?;
+    counters.for_pane(pane_id).snapshot_request();
 
     let render_ready_supported = client.render_ready_supported();
     let legacy_mode = sync_enabled && !render_ready_supported;
@@ -977,6 +978,12 @@ impl HubState {
             pending.visible = visible;
         }
         if let Some(binding) = self.binding_states.get_mut(&pane_id) {
+            if self.counters.is_enabled() {
+                eprintln!(
+                    "TERMSTEAD_TAB_VISIBILITY pane={:?} session={} visible={visible}",
+                    pane_id, binding.identity.session_id
+                );
+            }
             binding.visible = visible;
             if !visible {
                 if let Some(request_id) = binding.sync_in_flight.take() {
@@ -985,7 +992,6 @@ impl HubState {
                 }
                 binding.awaiting_ui_ack = None;
                 binding.pending_update = None;
-                binding.force_snapshot = true;
                 binding.next_legacy_poll = None;
             } else if self.legacy_mode {
                 binding.next_legacy_poll = Some(Instant::now());
@@ -1004,6 +1010,12 @@ impl HubState {
         let Some(binding) = self.binding_states.remove(&pane_id) else {
             return;
         };
+        if self.counters.is_enabled() {
+            eprintln!(
+                "TERMSTEAD_TAB_DETACH pane={:?} session={} attachment={:?}",
+                pane_id, binding.identity.session_id, binding.identity.attachment_id
+            );
+        }
         let request_ids = self
             .requests
             .iter()
@@ -1081,6 +1093,13 @@ impl HubState {
                         binding.sync_in_flight = Some(request_id);
                         binding.force_snapshot = false;
                     }
+                    self.counters.for_pane(pane_id).snapshot_request();
+                    if self.counters.is_enabled() {
+                        eprintln!(
+                            "TERMSTEAD_TAB_SYNC pane={:?} session={} kind=snapshot from_revision={} request={:?}",
+                            pane_id, identity.session_id, applied_revision.0, request_id
+                        );
+                    }
                 }
                 Err(error) => {
                     self.publish_error(pane_id, format!("snapshot request failed: {error}"))
@@ -1103,7 +1122,13 @@ impl HubState {
                     if let Some(binding) = self.binding_states.get_mut(&pane_id) {
                         binding.sync_in_flight = Some(request_id);
                     }
-                    self.counters.ipc_delta_request();
+                    self.counters.for_pane(pane_id).ipc_delta_request();
+                    if self.counters.is_enabled() {
+                        eprintln!(
+                            "TERMSTEAD_TAB_SYNC pane={:?} session={} kind=deltas from_revision={} request={:?}",
+                            pane_id, identity.session_id, applied_revision.0, request_id
+                        );
+                    }
                 }
                 Err(error) => self.publish_error(pane_id, format!("delta request failed: {error}")),
             }
@@ -1354,6 +1379,15 @@ impl HubState {
                         ..BindingState::new(identity, Revision(0), legacy_mode)
                     },
                 );
+                if self.counters.is_enabled() {
+                    eprintln!(
+                        "TERMSTEAD_TAB_BINDING pane={:?} session={} attachment={:?} generation={} visible={visible}",
+                        identity.pane_id,
+                        identity.session_id,
+                        identity.attachment_id,
+                        identity.generation,
+                    );
+                }
                 if let Some(pending) = self.pending_creates.get_mut(&context.pane_id) {
                     pending.control_acquired = true;
                 }
@@ -1367,10 +1401,9 @@ impl HubState {
                     operation: RequestOperation::InitialSnapshot,
                     expected_response: MessageKind::SnapshotResponse,
                 };
-                if let Err(error) =
-                    self.submit(MessageKind::SnapshotRequest, &request, snapshot_context)
-                {
-                    self.fail_pending_create(context.pane_id, error.to_string());
+                match self.submit(MessageKind::SnapshotRequest, &request, snapshot_context) {
+                    Ok(_) => self.counters.for_pane(context.pane_id).snapshot_request(),
+                    Err(error) => self.fail_pending_create(context.pane_id, error.to_string()),
                 }
             }
             RequestOperation::InitialSnapshot => {
@@ -1426,7 +1459,7 @@ impl HubState {
             }
             RequestOperation::Deltas => {
                 self.finish_sync(context.pane_id, request_id);
-                self.counters.ipc_delta_response();
+                self.counters.for_pane(context.pane_id).ipc_delta_response();
                 match terminal_ipc::decode_body::<DeltaSyncResponse>(body) {
                     Ok(DeltaSyncResponse::Deltas {
                         deltas,
@@ -1575,7 +1608,7 @@ impl HubState {
                 {
                     binding.awaiting_ui_ack = Some(target_revision);
                 }
-                self.counters.ipc_ui_notification();
+                self.counters.for_pane(pane_id).ipc_ui_notification();
                 if let Err(error) = self.ui_wake_sender.try_send(())
                     && error.is_disconnected()
                 {
@@ -1602,7 +1635,7 @@ impl HubState {
         };
         match self.updates.try_send(update) {
             Ok(()) => {
-                self.counters.ipc_ui_notification();
+                self.counters.for_pane(pane_id).ipc_ui_notification();
                 let _ = self.ui_wake_sender.try_send(());
             }
             Err(TrySendError::Full(update)) => {
@@ -2080,8 +2113,8 @@ mod tests {
         assert!(!binding.can_start_sync());
 
         binding.visible = true;
-        binding.force_snapshot = true;
         assert!(binding.can_start_sync());
+        assert!(!binding.force_snapshot);
     }
 
     #[test]
