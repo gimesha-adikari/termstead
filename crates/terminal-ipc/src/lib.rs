@@ -5,9 +5,13 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
+use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use terminal_core::{ClientHello, DaemonHello, ErrorCode, ErrorResponse};
+use terminal_core::{
+    ClientHello, DaemonHello, ErrorCode, ErrorResponse, GridSize, ListSessionsResponse, SessionId,
+    SessionLifecycle, SessionSummary,
+};
 use thiserror::Error;
 
 pub mod transport;
@@ -170,6 +174,44 @@ pub fn encode_body<T: Serialize>(body: &T) -> Result<Vec<u8>, FrameError> {
 
 pub fn decode_body<T: DeserializeOwned>(body: &[u8]) -> Result<T, FrameError> {
     postcard::from_bytes(body).map_err(|error| FrameError::Deserialize(error.to_string()))
+}
+
+#[derive(Deserialize, Serialize)]
+struct LegacySessionSummary {
+    session_id: SessionId,
+    lifecycle: SessionLifecycle,
+    revision: terminal_core::Revision,
+    size: GridSize,
+    title: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct LegacyListSessionsResponse {
+    sessions: Vec<LegacySessionSummary>,
+}
+
+pub fn decode_list_sessions_response(
+    body: &[u8],
+    extended_metadata: bool,
+) -> Result<ListSessionsResponse, FrameError> {
+    if extended_metadata {
+        return decode_body(body);
+    }
+    let legacy: LegacyListSessionsResponse = decode_body(body)?;
+    Ok(ListSessionsResponse {
+        sessions: legacy
+            .sessions
+            .into_iter()
+            .map(|summary| SessionSummary {
+                session_id: summary.session_id,
+                lifecycle: summary.lifecycle,
+                revision: summary.revision,
+                size: summary.size,
+                title: summary.title,
+                control_state: Default::default(),
+            })
+            .collect(),
+    })
 }
 
 pub fn write_message<W: Write, T: Serialize>(
@@ -482,6 +524,14 @@ impl Client {
                     actual: kind,
                 });
             }
+            if response_kind == MessageKind::ListSessionsResponse
+                && self.daemon_capabilities & CAP_SESSION_LIFECYCLE_V1 == 0
+            {
+                return Ok(decode_body(&encode_body(&decode_list_sessions_response(
+                    &frame.body,
+                    false,
+                )?)?)?);
+            }
             return Ok(decode_body(&frame.body)?);
         }
     }
@@ -508,7 +558,9 @@ fn remote_error(body: &[u8]) -> Result<ClientError, ClientError> {
 mod tests {
     use super::*;
     use std::io::Cursor;
-    use terminal_core::{ClientHello, RenderReadyEvent, Revision, SessionId};
+    use terminal_core::{
+        ClientHello, GridSize, RenderReadyEvent, Revision, SessionId, SessionLifecycle,
+    };
 
     #[test]
     fn frame_header_encoding_and_decoding() {
@@ -666,5 +718,33 @@ mod tests {
         assert_eq!(CAPABILITIES_V1 & CAP_RENDER_READY_EVENTS_V1, 0);
         assert_eq!(MessageKind::RenderDeltaEvent as u16, 53);
         assert_eq!(MessageKind::RenderReadyEvent as u16, 54);
+    }
+
+    #[test]
+    fn current_summary_decoder_accepts_legacy_list_payloads() {
+        let session_id = SessionId([7; 16]);
+        let encoded = encode_body(&LegacyListSessionsResponse {
+            sessions: (0..25_u8)
+                .map(|index| LegacySessionSummary {
+                    session_id: if index == 7 {
+                        session_id
+                    } else {
+                        SessionId([index; 16])
+                    },
+                    lifecycle: SessionLifecycle::Running,
+                    revision: Revision(u64::from(index)),
+                    size: GridSize::default(),
+                    title: format!("legacy-{index}"),
+                })
+                .collect(),
+        })
+        .unwrap();
+        let response = decode_list_sessions_response(&encoded, false).unwrap();
+        assert_eq!(response.sessions.len(), 25);
+        assert_eq!(response.sessions[7].session_id, session_id);
+        assert_eq!(
+            response.sessions[0].control_state,
+            terminal_core::SessionControlState::Detached
+        );
     }
 }

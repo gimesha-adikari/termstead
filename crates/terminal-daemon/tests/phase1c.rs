@@ -3,13 +3,15 @@
 mod support;
 
 use std::fs;
+use std::os::unix::net::UnixStream;
 use std::thread;
 use std::time::Duration;
 
 use support::{DaemonProcess, acquire, attach, send_text, snapshot_once, snapshot_text};
 use terminal_core::{
-    DetachSessionRequest, ListSessionsRequest, ListSessionsResponse, ReleaseControlRequest,
-    ResizeRequest, SessionLifecycle,
+    AcquireControlRequest, AttachSessionRequest, ClientHello, DaemonHello, DetachSessionRequest,
+    ListSessionsRequest, ListSessionsResponse, ReleaseControlRequest, ResizeRequest,
+    SessionControlState, SessionLifecycle,
 };
 use terminal_ipc::{MessageKind, read_frame, write_message};
 
@@ -51,6 +53,47 @@ fn detach(
             },
         )
         .expect("detach");
+}
+
+fn read_response_frame(
+    stream: &mut UnixStream,
+    request_id: u64,
+    expected: MessageKind,
+) -> terminal_ipc::Frame {
+    loop {
+        let frame = read_frame(stream).expect("read current-protocol response");
+        if frame.header.request_id == 0 {
+            continue;
+        }
+        assert_eq!(frame.header.request_id, request_id);
+        assert_eq!(
+            MessageKind::try_from(frame.header.message_kind).unwrap(),
+            expected
+        );
+        return frame;
+    }
+}
+
+fn current_protocol_handshake(stream: &mut UnixStream) {
+    write_message(
+        stream,
+        MessageKind::ClientHello,
+        1,
+        &ClientHello {
+            protocol_minor: terminal_ipc::PROTOCOL_MINOR,
+            client_version: "m5-phase1c-test".to_owned(),
+            minimum_daemon_minor: terminal_ipc::MIN_PROTOCOL_MINOR,
+            capabilities: terminal_ipc::CAPABILITIES_V3,
+        },
+    )
+    .expect("write current-protocol handshake");
+    let frame = read_response_frame(stream, 1, MessageKind::DaemonHello);
+    let hello: DaemonHello = terminal_ipc::decode_body(&frame.body).expect("decode daemon hello");
+    assert_eq!(hello.protocol_minor, terminal_ipc::PROTOCOL_MINOR);
+    assert_ne!(
+        hello.capabilities & terminal_ipc::CAP_SESSION_LIFECYCLE_V1,
+        0
+    );
 }
 
 #[test]
@@ -261,4 +304,199 @@ fn exited_session_retains_final_snapshot_after_engine_cleanup() {
             .iter()
             .all(|row| { row.len() == usize::from(snapshot.size.columns) })
     );
+}
+
+#[test]
+fn terminate_session_is_an_explicit_daemon_authoritative_request() {
+    let process = DaemonProcess::start();
+    let session_id = process.create_session();
+    let mut stream = process.raw_stream();
+    write_message(
+        &mut stream,
+        MessageKind::ClientHello,
+        1,
+        &terminal_core::ClientHello {
+            protocol_minor: terminal_ipc::PROTOCOL_MINOR,
+            client_version: "m5-test".to_owned(),
+            minimum_daemon_minor: terminal_ipc::MIN_PROTOCOL_MINOR,
+            capabilities: terminal_ipc::CAPABILITIES_V3,
+        },
+    )
+    .expect("write M5 handshake");
+    let hello = read_frame(&mut stream).expect("read M5 handshake");
+    assert_eq!(
+        MessageKind::try_from(hello.header.message_kind).unwrap(),
+        MessageKind::DaemonHello
+    );
+    let _: terminal_core::DaemonHello =
+        terminal_ipc::decode_body(&hello.body).expect("decode M5 handshake");
+    write_message(
+        &mut stream,
+        MessageKind::TerminateSessionRequest,
+        2,
+        &terminal_core::TerminateSessionRequest { session_id },
+    )
+    .expect("write terminate request");
+    let frame = read_frame(&mut stream).expect("read terminate response");
+    assert_eq!(frame.header.request_id, 2);
+    assert_eq!(
+        MessageKind::try_from(frame.header.message_kind).unwrap(),
+        MessageKind::TerminateSessionResponse
+    );
+    let response: terminal_core::TerminateSessionResponse =
+        terminal_ipc::decode_body(&frame.body).expect("decode terminate response");
+    assert_eq!(response.session_id, session_id);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        write_message(
+            &mut stream,
+            MessageKind::ListSessionsRequest,
+            3,
+            &ListSessionsRequest,
+        )
+        .expect("write list after termination");
+        let frame = read_frame(&mut stream).expect("read list after termination");
+        let listed: ListSessionsResponse =
+            terminal_ipc::decode_body(&frame.body).expect("decode list after termination");
+        if listed.sessions.iter().any(|summary| {
+            summary.session_id == session_id && summary.lifecycle == SessionLifecycle::Exited
+        }) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "terminated session did not reach Exited lifecycle"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn lifecycle_metadata_and_termination_are_scoped_to_the_selected_session() {
+    let process = DaemonProcess::start();
+    let first_session = process.create_session();
+    let second_session = process.create_session();
+    let mut stream = process.raw_stream();
+    current_protocol_handshake(&mut stream);
+
+    write_message(
+        &mut stream,
+        MessageKind::ListSessionsRequest,
+        2,
+        &ListSessionsRequest,
+    )
+    .expect("list detached sessions");
+    let listed: ListSessionsResponse = terminal_ipc::decode_body(
+        &read_response_frame(&mut stream, 2, MessageKind::ListSessionsResponse).body,
+    )
+    .expect("decode detached session list");
+    assert_eq!(
+        listed
+            .sessions
+            .iter()
+            .find(|session| session.session_id == first_session)
+            .expect("first session listed")
+            .control_state,
+        SessionControlState::Detached
+    );
+    assert_eq!(
+        listed
+            .sessions
+            .iter()
+            .find(|session| session.session_id == second_session)
+            .expect("second session listed")
+            .control_state,
+        SessionControlState::Detached
+    );
+
+    write_message(
+        &mut stream,
+        MessageKind::AttachSessionRequest,
+        3,
+        &AttachSessionRequest {
+            session_id: first_session,
+        },
+    )
+    .expect("attach first session");
+    let attachment: terminal_core::AttachSessionResponse = terminal_ipc::decode_body(
+        &read_response_frame(&mut stream, 3, MessageKind::AttachSessionResponse).body,
+    )
+    .expect("decode attachment");
+    write_message(
+        &mut stream,
+        MessageKind::AcquireControlRequest,
+        4,
+        &AcquireControlRequest {
+            session_id: first_session,
+            attachment_id: attachment.attachment_id,
+        },
+    )
+    .expect("acquire first-session control");
+    let _: terminal_core::AcquireControlResponse = terminal_ipc::decode_body(
+        &read_response_frame(&mut stream, 4, MessageKind::AcquireControlResponse).body,
+    )
+    .expect("decode control response");
+
+    write_message(
+        &mut stream,
+        MessageKind::ListSessionsRequest,
+        5,
+        &ListSessionsRequest,
+    )
+    .expect("list controlled session");
+    let listed: ListSessionsResponse = terminal_ipc::decode_body(
+        &read_response_frame(&mut stream, 5, MessageKind::ListSessionsResponse).body,
+    )
+    .expect("decode controlled session list");
+    assert_eq!(
+        listed
+            .sessions
+            .iter()
+            .find(|session| session.session_id == first_session)
+            .expect("controlled first session listed")
+            .control_state,
+        SessionControlState::Controlled
+    );
+
+    write_message(
+        &mut stream,
+        MessageKind::TerminateSessionRequest,
+        6,
+        &terminal_core::TerminateSessionRequest {
+            session_id: second_session,
+        },
+    )
+    .expect("terminate second session");
+    let terminated: terminal_core::TerminateSessionResponse = terminal_ipc::decode_body(
+        &read_response_frame(&mut stream, 6, MessageKind::TerminateSessionResponse).body,
+    )
+    .expect("decode termination response");
+    assert_eq!(terminated.session_id, second_session);
+    assert_eq!(terminated.lifecycle, SessionLifecycle::Exited);
+
+    write_message(
+        &mut stream,
+        MessageKind::ListSessionsRequest,
+        7,
+        &ListSessionsRequest,
+    )
+    .expect("list after scoped termination");
+    let listed: ListSessionsResponse = terminal_ipc::decode_body(
+        &read_response_frame(&mut stream, 7, MessageKind::ListSessionsResponse).body,
+    )
+    .expect("decode post-termination list");
+    let first = listed
+        .sessions
+        .iter()
+        .find(|session| session.session_id == first_session)
+        .expect("first session survives termination of second");
+    let second = listed
+        .sessions
+        .iter()
+        .find(|session| session.session_id == second_session)
+        .expect("second session remains discoverable after termination");
+    assert_ne!(first.lifecycle, SessionLifecycle::Exited);
+    assert_eq!(first.control_state, SessionControlState::Controlled);
+    assert_eq!(second.lifecycle, SessionLifecycle::Exited);
 }

@@ -823,6 +823,15 @@ impl WorkspaceState {
     }
 
     #[must_use]
+    pub fn pane_for_session(&self, session_id: SessionId) -> Option<PaneId> {
+        self.tabs.iter().find_map(|tab| {
+            tab.pane_ids()
+                .into_iter()
+                .find(|pane_id| tab.session_for_pane(*pane_id) == Some(session_id))
+        })
+    }
+
+    #[must_use]
     pub fn active_pane_id(&self) -> Option<PaneId> {
         self.active_tab().map(TabState::pane_id)
     }
@@ -1086,6 +1095,22 @@ mod tests {
             workspace.active_pane(),
             Some(&PaneNode::Leaf(tab.active_pane))
         );
+    }
+
+    #[test]
+    fn pane_lookup_resolves_session_identity_without_using_tab_position() {
+        let first_pane = PaneId::new();
+        let second_pane = PaneId::new();
+        let first = TabState::with_pane(first_pane, session(1), "first");
+        let second = TabState::with_pane(second_pane, session(2), "second");
+        let first_id = first.id;
+        let workspace = WorkspaceState {
+            id: WorkspaceId::new(),
+            tabs: vec![second, first],
+            active_tab: Some(first_id),
+        };
+        assert_eq!(workspace.pane_for_session(session(1)), Some(first_pane));
+        assert_eq!(workspace.pane_for_session(session(2)), Some(second_pane));
     }
 
     #[test]

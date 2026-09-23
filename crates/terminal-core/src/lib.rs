@@ -260,7 +260,7 @@ pub struct SessionSummary {
     pub revision: Revision,
     pub size: GridSize,
     pub title: String,
-    /// Defaults to Detached when decoding a pre-M5 session summary.
+    /// Legacy IPC list responses are normalized to Detached by terminal-ipc.
     #[serde(default)]
     pub control_state: SessionControlState,
 }

@@ -127,8 +127,8 @@ sample_run() {
         --vulkan-driver-select "${DRIVER_SELECT}" >"${log}" 2>&1 &
     app_pid=$!
 
-    ready_pattern="TERMSTEAD_TAB_STATE label=ready tabs=${TAB_COUNT} active_tab=.*pending_tabs=0 runtimes=${TAB_COUNT}"
-    measure_pattern="TERMSTEAD_TAB_STATE label=measure tabs=${TAB_COUNT} active_tab=.*pending_tabs=0 runtimes=${TAB_COUNT}"
+    ready_pattern="TERMSTEAD_TAB_STATE label=ready tabs=${TAB_COUNT} active_tab=.*pending_tabs=0 .*pending_splits=0 runtimes=${TAB_COUNT}"
+    measure_pattern="TERMSTEAD_TAB_STATE label=measure tabs=${TAB_COUNT} active_tab=.*pending_tabs=0 .*pending_splits=0 runtimes=${TAB_COUNT}"
     for _ in $(seq 1 1200); do
         rg -q "${ready_pattern}" "${log}" 2>/dev/null && break
         kill -0 "${app_pid}" 2>/dev/null || break

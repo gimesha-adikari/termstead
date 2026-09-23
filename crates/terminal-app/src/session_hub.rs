@@ -1,4 +1,8 @@
 use std::collections::{HashMap, VecDeque};
+use std::fs::OpenOptions;
+use std::io::ErrorKind;
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -25,6 +29,106 @@ use crate::shell::model::PaneId;
 
 const IPC_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const SETUP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
+const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn connect_with_bounded_startup(
+    args: &AppArgs,
+    socket: &Path,
+    command_sender: &Arc<HubInbox>,
+) -> Result<MultiplexedClient, String> {
+    let connect =
+        || MultiplexedClient::connect(socket, IPC_IO_TIMEOUT, HubWake(Arc::clone(command_sender)));
+
+    match connect() {
+        Ok(client) => return Ok(client),
+        Err(error) if args.socket.is_some() => {
+            return Err(format!(
+                "cannot connect to terminald at {}: {error}",
+                socket.display()
+            ));
+        }
+        Err(error) if socket.exists() => {
+            return Err(format!(
+                "terminald socket exists but is unavailable at {}: {error}",
+                socket.display()
+            ));
+        }
+        Err(_) => {}
+    }
+
+    let executable = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(|parent| parent.join("terminald")))
+        .filter(|path| path.is_file())
+        .ok_or_else(|| {
+            format!(
+                "cannot locate terminald beside Termstead; start terminald first or pass --socket {}",
+                socket.display()
+            )
+        })?;
+    if let Some(parent) = socket.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            format!(
+                "cannot create terminald socket directory {}: {error}",
+                parent.display()
+            )
+        })?;
+    }
+    let lock_path = socket.with_extension("startup.lock");
+    let lock = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock_path);
+    let owns_lock = match lock {
+        Ok(_) => true,
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => false,
+        Err(error) => {
+            return Err(format!(
+                "cannot coordinate terminald startup for {}: {error}",
+                socket.display()
+            ));
+        }
+    };
+
+    if owns_lock {
+        let spawn_result = Command::new(&executable)
+            .arg("--socket")
+            .arg(socket)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        if let Err(error) = spawn_result {
+            let _ = std::fs::remove_file(&lock_path);
+            return Err(format!("failed to start terminald: {error}"));
+        }
+    }
+
+    let deadline = Instant::now() + DAEMON_START_TIMEOUT;
+    loop {
+        let last_error = match connect() {
+            Ok(client) => {
+                if owns_lock {
+                    let _ = std::fs::remove_file(&lock_path);
+                }
+                return Ok(client);
+            }
+            Err(error) => error.to_string(),
+        };
+        if Instant::now() >= deadline {
+            if owns_lock {
+                let _ = std::fs::remove_file(&lock_path);
+            }
+            return Err(format!(
+                "terminald did not become ready at {} within {:?}: {}",
+                socket.display(),
+                DAEMON_START_TIMEOUT,
+                last_error
+            ));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
 
 #[derive(Debug)]
 enum HubMessage {
@@ -36,7 +140,7 @@ enum HubMessage {
 
 #[derive(Debug)]
 struct HubCommand {
-    pane_id: PaneId,
+    pane_id: Option<PaneId>,
     command: WorkerCommand,
 }
 
@@ -335,6 +439,30 @@ enum RequestOperation {
     Cleanup,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GlobalOperation {
+    ListSessions {
+        generation: u64,
+    },
+    TerminateSession {
+        session_id: SessionId,
+        generation: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GlobalRequestContext {
+    operation: GlobalOperation,
+    expected_response: MessageKind,
+}
+
+fn global_operation_generation(operation: GlobalOperation) -> u64 {
+    match operation {
+        GlobalOperation::ListSessions { generation }
+        | GlobalOperation::TerminateSession { generation, .. } => generation,
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct RequestContext {
     pane_id: PaneId,
@@ -445,7 +573,10 @@ impl SessionHubHandle {
             WorkerCommand::Mouse(input) if input.kind == terminal_core::MouseEventKind::Move
         );
         let command_name = command_name(&command);
-        let command = HubCommand { pane_id, command };
+        let command = HubCommand {
+            pane_id: Some(pane_id),
+            command,
+        };
         if is_mouse_move {
             return match self.commands.try_send_command(command) {
                 Ok(()) => true,
@@ -473,6 +604,33 @@ impl SessionHubHandle {
                 false
             }
             Err(HubSendError::Full(_command)) => {
+                eprintln!(
+                    "TERMSTEAD_IPC_COMMAND_DROPPED kind={} reason=command_queue_full",
+                    command_name
+                );
+                false
+            }
+        }
+    }
+
+    pub(super) fn send_global(&self, command: WorkerCommand) -> bool {
+        if self.disabled {
+            return true;
+        }
+        let command_name = command_name(&command);
+        match self.commands.send_command(HubCommand {
+            pane_id: None,
+            command,
+        }) {
+            Ok(()) => true,
+            Err(HubSendError::Closed(_)) => {
+                eprintln!(
+                    "TERMSTEAD_IPC_COMMAND_DROPPED kind={} reason=hub_disconnected",
+                    command_name
+                );
+                false
+            }
+            Err(HubSendError::Full(_)) => {
                 eprintln!(
                     "TERMSTEAD_IPC_COMMAND_DROPPED kind={} reason=command_queue_full",
                     command_name
@@ -531,14 +689,7 @@ fn initialize_session(
         ready_sender,
     } = channels;
     let socket = args.socket.clone().unwrap_or_else(default_socket_path);
-    let wake = HubWake(Arc::clone(&command_sender));
-    let mut client =
-        MultiplexedClient::connect(&socket, IPC_IO_TIMEOUT, wake).map_err(|error| {
-            format!(
-                "cannot connect to terminald at {}: {error}",
-                socket.display()
-            )
-        })?;
+    let mut client = connect_with_bounded_startup(args, &socket, &command_sender)?;
     let required = CAP_RENDER_DELTA_V1
         | CAP_SEMANTIC_KEY_INPUT_V1
         | CAP_PASTE_V1
@@ -642,10 +793,11 @@ fn initialize_session(
     let render_ready_supported = client.render_ready_supported();
     let legacy_mode = sync_enabled && !render_ready_supported;
     eprintln!(
-        "TERMSTEAD_SESSION_HUB mode={} protocol_minor={} render_ready_supported={} sync_enabled={}",
+        "TERMSTEAD_SESSION_HUB mode={} protocol_minor={} render_ready_supported={} session_lifecycle_supported={} sync_enabled={}",
         if legacy_mode { "legacy" } else { "event" },
         client.negotiated_protocol_minor(),
         render_ready_supported,
+        client.session_lifecycle_supported(),
         sync_enabled,
     );
     let mut hub = HubState {
@@ -658,6 +810,9 @@ fn initialize_session(
         pending_creates: HashMap::new(),
         pending_unbound_updates: HashMap::new(),
         requests: HashMap::new(),
+        global_requests: HashMap::new(),
+        pending_discovery_generation: None,
+        pending_global_update: None,
         updates,
         ui_wake_sender,
         sync_enabled,
@@ -754,6 +909,9 @@ struct HubState {
     pending_creates: HashMap<PaneId, PendingCreate>,
     pending_unbound_updates: HashMap<PaneId, WorkerUpdate>,
     requests: HashMap<RequestId, RequestContext>,
+    global_requests: HashMap<RequestId, GlobalRequestContext>,
+    pending_discovery_generation: Option<u64>,
+    pending_global_update: Option<WorkerUpdate>,
     updates: SyncSender<WorkerUpdate>,
     ui_wake_sender: futures_mpsc::Sender<()>,
     sync_enabled: bool,
@@ -810,76 +968,103 @@ impl HubState {
     fn handle_command(&mut self, command: HubCommand) -> bool {
         let HubCommand { pane_id, command } = command;
         match command {
-            WorkerCommand::Acknowledge(revision) => self.acknowledge(pane_id, revision),
-            WorkerCommand::RequestSnapshot => {
-                if let Some(binding) = self.binding_states.get_mut(&pane_id) {
-                    binding.force_snapshot = true;
-                }
-                self.start_sync_if_possible(pane_id);
+            WorkerCommand::ListSessions { generation } => {
+                self.request_list_sessions(generation);
             }
-            WorkerCommand::CreateSession => self.start_create(pane_id),
-            WorkerCommand::CloseBinding => self.close_binding(pane_id),
-            WorkerCommand::SetVisible(visible) => self.set_visible(pane_id, visible),
-            WorkerCommand::Text(text) => self.submit_input(
-                pane_id,
-                MessageKind::TextInputRequest,
-                MessageKind::TextInputResponse,
-                &TextInputRequest {
-                    session_id: self.session_id(pane_id),
-                    attachment_id: self.attachment_id(pane_id),
-                    text,
-                },
-            ),
-            WorkerCommand::Key(input) => self.submit_input(
-                pane_id,
-                MessageKind::KeyInputRequest,
-                MessageKind::KeyInputResponse,
-                &KeyInputRequest {
-                    session_id: self.session_id(pane_id),
-                    attachment_id: self.attachment_id(pane_id),
-                    input,
-                },
-            ),
-            WorkerCommand::Paste(text) => self.submit_input(
-                pane_id,
-                MessageKind::PasteRequest,
-                MessageKind::PasteResponse,
-                &terminal_core::PasteRequest {
-                    session_id: self.session_id(pane_id),
-                    attachment_id: self.attachment_id(pane_id),
-                    text,
-                },
-            ),
-            WorkerCommand::Focus(focused) => self.submit_input(
-                pane_id,
-                MessageKind::FocusChangedRequest,
-                MessageKind::FocusChangedResponse,
-                &FocusChangedRequest {
-                    session_id: self.session_id(pane_id),
-                    attachment_id: self.attachment_id(pane_id),
-                    focused,
-                },
-            ),
-            WorkerCommand::Mouse(input) => self.submit_input(
-                pane_id,
-                MessageKind::MouseInputRequest,
-                MessageKind::MouseInputResponse,
-                &MouseInputRequest {
-                    session_id: self.session_id(pane_id),
-                    attachment_id: self.attachment_id(pane_id),
-                    input,
-                },
-            ),
-            WorkerCommand::Resize(size) => self.submit_input(
-                pane_id,
-                MessageKind::ResizeRequest,
-                MessageKind::ResizeResponse,
-                &terminal_core::ResizeRequest {
-                    session_id: self.session_id(pane_id),
-                    attachment_id: self.attachment_id(pane_id),
-                    size,
-                },
-            ),
+            WorkerCommand::TerminateSession {
+                session_id,
+                generation,
+            } => self.request_terminate_session(session_id, generation),
+            WorkerCommand::AttachSession(session_id) => {
+                if let Some(pane_id) = pane_id {
+                    self.start_attach_existing(pane_id, session_id);
+                }
+            }
+            command => {
+                let Some(pane_id) = pane_id else {
+                    self.publish_global_failure(
+                        0,
+                        None,
+                        "pane-bound command had no pane".to_owned(),
+                    );
+                    return false;
+                };
+                match command {
+                    WorkerCommand::Acknowledge(revision) => self.acknowledge(pane_id, revision),
+                    WorkerCommand::RequestSnapshot => {
+                        if let Some(binding) = self.binding_states.get_mut(&pane_id) {
+                            binding.force_snapshot = true;
+                        }
+                        self.start_sync_if_possible(pane_id);
+                    }
+                    WorkerCommand::CreateSession => self.start_create(pane_id),
+                    WorkerCommand::CloseBinding => self.close_binding(pane_id),
+                    WorkerCommand::SetVisible(visible) => self.set_visible(pane_id, visible),
+                    WorkerCommand::Text(text) => self.submit_input(
+                        pane_id,
+                        MessageKind::TextInputRequest,
+                        MessageKind::TextInputResponse,
+                        &TextInputRequest {
+                            session_id: self.session_id(pane_id),
+                            attachment_id: self.attachment_id(pane_id),
+                            text,
+                        },
+                    ),
+                    WorkerCommand::Key(input) => self.submit_input(
+                        pane_id,
+                        MessageKind::KeyInputRequest,
+                        MessageKind::KeyInputResponse,
+                        &KeyInputRequest {
+                            session_id: self.session_id(pane_id),
+                            attachment_id: self.attachment_id(pane_id),
+                            input,
+                        },
+                    ),
+                    WorkerCommand::Paste(text) => self.submit_input(
+                        pane_id,
+                        MessageKind::PasteRequest,
+                        MessageKind::PasteResponse,
+                        &terminal_core::PasteRequest {
+                            session_id: self.session_id(pane_id),
+                            attachment_id: self.attachment_id(pane_id),
+                            text,
+                        },
+                    ),
+                    WorkerCommand::Focus(focused) => self.submit_input(
+                        pane_id,
+                        MessageKind::FocusChangedRequest,
+                        MessageKind::FocusChangedResponse,
+                        &FocusChangedRequest {
+                            session_id: self.session_id(pane_id),
+                            attachment_id: self.attachment_id(pane_id),
+                            focused,
+                        },
+                    ),
+                    WorkerCommand::Mouse(input) => self.submit_input(
+                        pane_id,
+                        MessageKind::MouseInputRequest,
+                        MessageKind::MouseInputResponse,
+                        &MouseInputRequest {
+                            session_id: self.session_id(pane_id),
+                            attachment_id: self.attachment_id(pane_id),
+                            input,
+                        },
+                    ),
+                    WorkerCommand::Resize(size) => self.submit_input(
+                        pane_id,
+                        MessageKind::ResizeRequest,
+                        MessageKind::ResizeResponse,
+                        &terminal_core::ResizeRequest {
+                            session_id: self.session_id(pane_id),
+                            attachment_id: self.attachment_id(pane_id),
+                            size,
+                        },
+                    ),
+                    WorkerCommand::ListSessions { .. }
+                    | WorkerCommand::AttachSession(_)
+                    | WorkerCommand::TerminateSession { .. } => unreachable!(),
+                }
+            }
         }
         false
     }
@@ -979,6 +1164,106 @@ impl HubState {
                 format!("failed to create terminal session: {error}"),
             );
         }
+    }
+
+    fn start_attach_existing(&mut self, pane_id: PaneId, session_id: SessionId) {
+        if self.binding_states.contains_key(&pane_id)
+            || self.pending_creates.contains_key(&pane_id)
+            || self.bindings.by_session.contains_key(&session_id)
+        {
+            self.publish_unbound_update(WorkerUpdate::BindingFailed {
+                pane_id,
+                error: "session is already attached in this window".to_owned(),
+            });
+            return;
+        }
+        self.pending_creates.insert(
+            pane_id,
+            PendingCreate {
+                generation: 1,
+                session_id: Some(session_id),
+                attachment_id: None,
+                cancelled: false,
+                visible: true,
+                control_acquired: false,
+            },
+        );
+        let context = RequestContext {
+            pane_id,
+            identity: None,
+            operation: RequestOperation::AttachSession,
+            expected_response: MessageKind::AttachSessionResponse,
+        };
+        if let Err(error) = self.submit(
+            MessageKind::AttachSessionRequest,
+            &AttachSessionRequest { session_id },
+            context,
+        ) {
+            self.fail_pending_create(pane_id, error.to_string());
+        }
+    }
+
+    fn request_list_sessions(&mut self, generation: u64) {
+        if self
+            .global_requests
+            .values()
+            .any(|context| matches!(context.operation, GlobalOperation::ListSessions { .. }))
+        {
+            self.pending_discovery_generation = Some(
+                self.pending_discovery_generation
+                    .unwrap_or_default()
+                    .max(generation),
+            );
+            return;
+        }
+        let context = GlobalRequestContext {
+            operation: GlobalOperation::ListSessions { generation },
+            expected_response: MessageKind::ListSessionsResponse,
+        };
+        match self.submit_global(
+            MessageKind::ListSessionsRequest,
+            &ListSessionsRequest,
+            context,
+        ) {
+            Ok(_) => {}
+            Err(error) => self.publish_global_failure(generation, None, error.to_string()),
+        }
+    }
+
+    fn request_terminate_session(&mut self, session_id: SessionId, generation: u64) {
+        if !self.client.session_lifecycle_supported() {
+            self.publish_global_failure(
+                generation,
+                Some(session_id),
+                "terminald does not support confirmed session termination".to_owned(),
+            );
+            return;
+        }
+        let context = GlobalRequestContext {
+            operation: GlobalOperation::TerminateSession {
+                session_id,
+                generation,
+            },
+            expected_response: MessageKind::TerminateSessionResponse,
+        };
+        if let Err(error) = self.submit_global(
+            MessageKind::TerminateSessionRequest,
+            &terminal_core::TerminateSessionRequest { session_id },
+            context,
+        ) {
+            self.publish_global_failure(generation, Some(session_id), error.to_string());
+        }
+    }
+
+    fn submit_global<T: serde::Serialize>(
+        &mut self,
+        kind: MessageKind,
+        body: &T,
+        context: GlobalRequestContext,
+    ) -> Result<RequestId, TransportError> {
+        let request_id = self.client.submit(kind, body)?;
+        self.global_requests.insert(request_id, context);
+        Ok(request_id)
     }
 
     fn set_visible(&mut self, pane_id: PaneId, visible: bool) {
@@ -1249,6 +1534,10 @@ impl HubState {
     }
 
     fn handle_response(&mut self, request_id: RequestId, kind: MessageKind, body: &[u8]) {
+        if let Some(context) = self.global_requests.remove(&request_id) {
+            self.handle_global_response(context, kind, body);
+            return;
+        }
         let Some(context) = self.requests.remove(&request_id) else {
             return;
         };
@@ -1317,6 +1606,27 @@ impl HubState {
                         return;
                     }
                 };
+                let requested_session = self
+                    .pending_creates
+                    .get(&context.pane_id)
+                    .and_then(|pending| pending.session_id);
+                if requested_session != Some(response.session_id) {
+                    let identity = BindingIdentity {
+                        pane_id: context.pane_id,
+                        session_id: response.session_id,
+                        attachment_id: response.attachment_id,
+                        generation: self
+                            .pending_creates
+                            .get(&context.pane_id)
+                            .map_or(1, |pending| pending.generation),
+                    };
+                    self.submit_cleanup(identity, false);
+                    self.fail_pending_create(
+                        context.pane_id,
+                        "daemon returned an attachment for an unexpected session".to_owned(),
+                    );
+                    return;
+                }
                 let cancelled = self
                     .pending_creates
                     .get(&context.pane_id)
@@ -1361,6 +1671,22 @@ impl HubState {
                 if pending.cancelled {
                     self.submit_pending_detach(context.pane_id, response.attachment_id, true);
                     self.pending_creates.remove(&context.pane_id);
+                    return;
+                }
+                if pending.attachment_id != Some(response.attachment_id) {
+                    let identity = BindingIdentity {
+                        pane_id: context.pane_id,
+                        session_id: pending
+                            .session_id
+                            .expect("attach response precedes acquire"),
+                        attachment_id: response.attachment_id,
+                        generation: pending.generation,
+                    };
+                    self.submit_cleanup(identity, false);
+                    self.fail_pending_create(
+                        context.pane_id,
+                        "daemon returned control for an unexpected attachment".to_owned(),
+                    );
                     return;
                 }
                 let identity = BindingIdentity {
@@ -1515,6 +1841,84 @@ impl HubState {
         }
     }
 
+    fn handle_global_response(
+        &mut self,
+        context: GlobalRequestContext,
+        kind: MessageKind,
+        body: &[u8],
+    ) {
+        if kind == MessageKind::Error {
+            let error = terminal_ipc::decode_body::<terminal_core::ErrorResponse>(body)
+                .map(|error| format!("{}: {}", error.code, error.message))
+                .unwrap_or_else(|error| error.to_string());
+            let session_id = match context.operation {
+                GlobalOperation::TerminateSession { session_id, .. } => Some(session_id),
+                GlobalOperation::ListSessions { .. } => None,
+            };
+            self.publish_global_failure(
+                global_operation_generation(context.operation),
+                session_id,
+                error,
+            );
+            self.maybe_start_pending_discovery();
+            return;
+        }
+        if kind != context.expected_response {
+            self.publish_global_failure(
+                global_operation_generation(context.operation),
+                match context.operation {
+                    GlobalOperation::TerminateSession { session_id, .. } => Some(session_id),
+                    GlobalOperation::ListSessions { .. } => None,
+                },
+                format!(
+                    "daemon returned {kind:?}; expected {:?}",
+                    context.expected_response
+                ),
+            );
+            self.maybe_start_pending_discovery();
+            return;
+        }
+        match context.operation {
+            GlobalOperation::ListSessions { generation } => {
+                match terminal_ipc::decode_list_sessions_response(
+                    body,
+                    self.client.session_lifecycle_supported(),
+                ) {
+                    Ok(response) => self.publish_global_update(WorkerUpdate::SessionList {
+                        generation,
+                        sessions: response.sessions,
+                    }),
+                    Err(error) => self.publish_global_failure(generation, None, error.to_string()),
+                }
+                self.maybe_start_pending_discovery();
+            }
+            GlobalOperation::TerminateSession {
+                session_id,
+                generation,
+            } => match terminal_ipc::decode_body::<terminal_core::TerminateSessionResponse>(body) {
+                Ok(response) if response.session_id == session_id => {
+                    self.publish_global_update(WorkerUpdate::SessionTerminated {
+                        generation,
+                        session_id: response.session_id,
+                        lifecycle: response.lifecycle,
+                        revision: response.revision,
+                    })
+                }
+                Ok(response) => self.publish_global_failure(
+                    generation,
+                    Some(session_id),
+                    format!(
+                        "terminald returned termination for unexpected session {}",
+                        response.session_id
+                    ),
+                ),
+                Err(error) => {
+                    self.publish_global_failure(generation, Some(session_id), error.to_string())
+                }
+            },
+        }
+    }
+
     fn finish_sync(&mut self, pane_id: PaneId, request_id: RequestId) {
         if let Some(binding) = self.binding_states.get_mut(&pane_id)
             && binding.sync_in_flight == Some(request_id)
@@ -1653,7 +2057,69 @@ impl HubState {
         }
     }
 
+    fn publish_global_update(&mut self, update: WorkerUpdate) {
+        match self.updates.try_send(update) {
+            Ok(()) => {
+                let _ = self.ui_wake_sender.try_send(());
+            }
+            Err(TrySendError::Full(update)) => {
+                let replaceable = match (&self.pending_global_update, &update) {
+                    (
+                        Some(WorkerUpdate::SessionList {
+                            generation: existing_generation,
+                            ..
+                        }),
+                        WorkerUpdate::SessionList {
+                            generation: incoming_generation,
+                            ..
+                        },
+                    ) => Some(*incoming_generation >= *existing_generation),
+                    (None, _) => Some(true),
+                    _ => None,
+                };
+                match replaceable {
+                    Some(true) => self.pending_global_update = Some(update),
+                    Some(false) => {}
+                    None => {
+                        // A termination result is not coalescible with a list
+                        // refresh. Fail closed rather than silently dropping
+                        // the authoritative action result.
+                        self.pending_disconnect = true;
+                    }
+                }
+            }
+            Err(TrySendError::Disconnected(_)) => self.pending_disconnect = true,
+        }
+    }
+
+    fn publish_global_failure(
+        &mut self,
+        generation: u64,
+        session_id: Option<SessionId>,
+        error: String,
+    ) {
+        self.publish_global_update(WorkerUpdate::SessionActionFailed {
+            generation,
+            session_id,
+            error,
+        });
+    }
+
+    fn maybe_start_pending_discovery(&mut self) {
+        if self.pending_global_update.is_some() {
+            return;
+        }
+        if let Some(generation) = self.pending_discovery_generation.take() {
+            self.request_list_sessions(generation);
+        }
+    }
+
     fn try_publish_pending_update(&mut self) {
+        if let Some(update) = self.pending_global_update.take() {
+            self.publish_global_update(update);
+            self.maybe_start_pending_discovery();
+            return;
+        }
         if let Some((&pane_id, update)) = self
             .pending_unbound_updates
             .iter()
@@ -1687,6 +2153,7 @@ impl HubState {
         if target_revision.is_none() {
             self.start_sync_if_possible(pane_id);
         }
+        self.maybe_start_pending_discovery();
     }
 
     fn acknowledge(&mut self, pane_id: PaneId, revision: Revision) {
@@ -1743,7 +2210,10 @@ fn update_revision(update: &WorkerUpdate) -> Option<Revision> {
         WorkerUpdate::Title { .. }
         | WorkerUpdate::Error { .. }
         | WorkerUpdate::BindingFailed { .. }
-        | WorkerUpdate::Disconnected { .. } => None,
+        | WorkerUpdate::Disconnected { .. }
+        | WorkerUpdate::SessionList { .. }
+        | WorkerUpdate::SessionTerminated { .. }
+        | WorkerUpdate::SessionActionFailed { .. } => None,
     }
 }
 
@@ -1775,6 +2245,9 @@ impl WorkerUpdate {
             | Self::Error { pane_id, .. }
             | Self::BindingFailed { pane_id, .. } => Some(*pane_id),
             Self::Disconnected { pane_id, .. } => *pane_id,
+            Self::SessionList { .. }
+            | Self::SessionTerminated { .. }
+            | Self::SessionActionFailed { .. } => None,
         }
     }
 }
@@ -1817,6 +2290,9 @@ fn command_name(command: &WorkerCommand) -> &'static str {
             terminal_core::MouseEventKind::WheelDown => "mouse_wheel_down",
         },
         WorkerCommand::Resize(_) => "resize",
+        WorkerCommand::ListSessions { .. } => "list_sessions",
+        WorkerCommand::AttachSession(_) => "attach_session",
+        WorkerCommand::TerminateSession { .. } => "terminate_session",
     }
 }
 
@@ -1894,6 +2370,9 @@ mod tests {
             pending_creates: HashMap::new(),
             pending_unbound_updates: HashMap::new(),
             requests: HashMap::new(),
+            global_requests: HashMap::new(),
+            pending_discovery_generation: None,
+            pending_global_update: None,
             updates,
             ui_wake_sender,
             sync_enabled: true,
@@ -1904,11 +2383,11 @@ mod tests {
 
         let started = Instant::now();
         assert!(!hub.handle_command(HubCommand {
-            pane_id: identity.pane_id,
+            pane_id: Some(identity.pane_id),
             command: WorkerCommand::Text("input while waiting".to_owned()),
         }));
         assert!(!hub.handle_command(HubCommand {
-            pane_id: identity.pane_id,
+            pane_id: Some(identity.pane_id),
             command: WorkerCommand::Resize(GridSize::default()),
         }));
         assert!(
@@ -1928,7 +2407,7 @@ mod tests {
         let inbox = Arc::new(HubInbox::new(1));
         inbox
             .try_send_command(HubCommand {
-                pane_id: PaneId::new(),
+                pane_id: Some(PaneId::new()),
                 command: WorkerCommand::Text("queued".to_owned()),
             })
             .expect("command queue accepts its bounded item");

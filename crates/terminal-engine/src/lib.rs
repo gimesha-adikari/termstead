@@ -456,7 +456,12 @@ impl EngineHandle {
     }
 
     pub fn shutdown(&self) -> Result<(), EngineError> {
-        self.send_event_loop_message(Msg::Shutdown)
+        self.send_event_loop_message(Msg::Shutdown)?;
+        self.metadata
+            .lock()
+            .expect("engine metadata mutex poisoned")
+            .lifecycle = SessionLifecycle::Exited;
+        Ok(())
     }
 }
 
