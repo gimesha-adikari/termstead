@@ -176,6 +176,14 @@ terminald, measured by sum(PSS), stays below the 70 MiB ceiling for all three
 scenarios. Whole-set RSS/PSS/private and child-shell values remain visible so
 shared mappings and workload cost are not hidden.
 
+The final Wayland split smoke with GPUI instrumentation reported
+`retry_schedules=0`, `reschedule_requests=0`, `park_transitions=7`, and
+`legacy_polling_ticks=0`; the shell introduced no independent frame or polling
+stream. Its lifetime counters were 42 terminal paints, 182 row-cache rebuilds,
+and 8 window invalidations while the scripted split/focus/resize/close actions
+were active. These are active-scenario counters, not a claim of zero work
+during legitimate terminal cursor activity.
+
 ## X11 smoke and session survival
 
 An X11-only release build was run on `DISPLAY=:0` with `WAYLAND_DISPLAY` and
