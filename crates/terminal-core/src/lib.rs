@@ -119,6 +119,15 @@ pub enum SessionLifecycle {
     Exited,
 }
 
+/// Daemon-authoritative attachment/control availability for discovery clients.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SessionControlState {
+    #[default]
+    Detached,
+    Observed,
+    Controlled,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ClientHello {
     pub protocol_minor: u16,
@@ -251,11 +260,26 @@ pub struct SessionSummary {
     pub revision: Revision,
     pub size: GridSize,
     pub title: String,
+    /// Defaults to Detached when decoding a pre-M5 session summary.
+    #[serde(default)]
+    pub control_state: SessionControlState,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ListSessionsResponse {
     pub sessions: Vec<SessionSummary>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TerminateSessionRequest {
+    pub session_id: SessionId,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TerminateSessionResponse {
+    pub session_id: SessionId,
+    pub lifecycle: SessionLifecycle,
+    pub revision: Revision,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

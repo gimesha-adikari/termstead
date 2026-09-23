@@ -354,6 +354,7 @@ impl EngineHandle {
             revision: metadata.revision,
             size: metadata.size,
             title: metadata.title.clone(),
+            control_state: terminal_core::SessionControlState::Detached,
         }
     }
 

@@ -16,9 +16,9 @@ use terminal_core::{
 use thiserror::Error;
 
 use crate::{
-    CAPABILITIES_V1, CAPABILITIES_V2, Frame, FrameError, FrameHeader, MIN_PROTOCOL_MINOR,
-    MessageKind, PREVIOUS_PROTOCOL_MINOR, PROTOCOL_MINOR, decode_body, encode_body, read_frame,
-    write_frame,
+    CAPABILITIES_V2, CAPABILITIES_V3, Frame, FrameError, FrameHeader, MIN_PROTOCOL_MINOR,
+    MessageKind, PREVIOUS_PROTOCOL_MINOR, PROTOCOL_MINOR, capabilities_for_minor, decode_body,
+    encode_body, read_frame, write_frame,
 };
 
 pub const MAX_PENDING_REQUESTS: usize = 64;
@@ -345,8 +345,14 @@ impl MultiplexedClient {
 
     #[must_use]
     pub fn render_ready_supported(&self) -> bool {
-        self.negotiated_protocol_minor >= PROTOCOL_MINOR
+        self.negotiated_protocol_minor >= PREVIOUS_PROTOCOL_MINOR
             && self.daemon_capabilities & crate::CAP_RENDER_READY_EVENTS_V1 != 0
+    }
+
+    #[must_use]
+    pub fn session_lifecycle_supported(&self) -> bool {
+        self.negotiated_protocol_minor >= PROTOCOL_MINOR
+            && self.daemon_capabilities & crate::CAP_SESSION_LIFECYCLE_V1 != 0
     }
 
     pub fn submit<T: serde::Serialize>(
@@ -378,6 +384,7 @@ impl MultiplexedClient {
                 | MessageKind::BellEvent
                 | MessageKind::RenderDeltaEvent
                 | MessageKind::RenderReadyEvent
+                | MessageKind::TerminateSessionResponse
         ) {
             return Err(TransportError::Frame(
                 "message kind is not a request".to_owned(),
@@ -510,13 +517,13 @@ fn connect_handshake(
     path: &Path,
     timeout: Duration,
 ) -> Result<(UnixStream, u16, u64), TransportError> {
-    match connect_handshake_attempt(path, timeout, PROTOCOL_MINOR, CAPABILITIES_V2) {
+    match connect_handshake_attempt(path, timeout, PROTOCOL_MINOR, CAPABILITIES_V3) {
         Ok(value) => Ok(value),
         Err(TransportError::HandshakeRejected {
             code: ErrorCode::ProtocolMismatch,
             ..
         }) if PREVIOUS_PROTOCOL_MINOR < PROTOCOL_MINOR => {
-            connect_handshake_attempt(path, timeout, PREVIOUS_PROTOCOL_MINOR, CAPABILITIES_V1)
+            connect_handshake_attempt(path, timeout, PREVIOUS_PROTOCOL_MINOR, CAPABILITIES_V2)
         }
         Err(error) => Err(error),
     }
@@ -575,11 +582,9 @@ fn connect_handshake_attempt(
             daemon_hello.protocol_minor, protocol_minor
         )));
     }
-    let negotiated_capabilities = if daemon_hello.protocol_minor < PROTOCOL_MINOR {
-        daemon_hello.capabilities & CAPABILITIES_V1
-    } else {
-        daemon_hello.capabilities & capabilities
-    };
+    let negotiated_capabilities = daemon_hello.capabilities
+        & capabilities
+        & capabilities_for_minor(daemon_hello.protocol_minor);
     Ok((stream, daemon_hello.protocol_minor, negotiated_capabilities))
 }
 
@@ -821,7 +826,7 @@ mod tests {
             let first_hello = read_frame(&mut first).unwrap();
             let first_body: ClientHello = decode_body(&first_hello.body).unwrap();
             assert_eq!(first_body.protocol_minor, PROTOCOL_MINOR);
-            assert_eq!(first_body.capabilities, CAPABILITIES_V2);
+            assert_eq!(first_body.capabilities, CAPABILITIES_V3);
             write_message(
                 &mut first,
                 MessageKind::Error,
@@ -838,7 +843,7 @@ mod tests {
             let second_hello = read_frame(&mut second).unwrap();
             let second_body: ClientHello = decode_body(&second_hello.body).unwrap();
             assert_eq!(second_body.protocol_minor, PREVIOUS_PROTOCOL_MINOR);
-            assert_eq!(second_body.capabilities, CAPABILITIES_V1);
+            assert_eq!(second_body.capabilities, CAPABILITIES_V2);
             write_message(
                 &mut second,
                 MessageKind::DaemonHello,
@@ -847,7 +852,7 @@ mod tests {
                     protocol_minor: PREVIOUS_PROTOCOL_MINOR,
                     daemon_version: "old-daemon".to_owned(),
                     minimum_client_minor: MIN_PROTOCOL_MINOR,
-                    capabilities: CAPABILITIES_V1,
+                    capabilities: CAPABILITIES_V2,
                 },
             )
             .unwrap();
@@ -857,7 +862,7 @@ mod tests {
         let mut client = MultiplexedClient::connect(&path, Duration::from_secs(1), wake_sender)
             .expect("protocol-mismatch retry should connect at the previous minor");
         assert_eq!(client.negotiated_protocol_minor(), PREVIOUS_PROTOCOL_MINOR);
-        assert!(!client.render_ready_supported());
+        assert!(client.render_ready_supported());
         client.shutdown();
         server.join().unwrap();
         let _ = std::fs::remove_file(path);
