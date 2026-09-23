@@ -196,19 +196,17 @@ impl WindowShell {
                     generation,
                     sessions,
                 } => {
-                    self.session_rows = sessions;
-                    if let OverlayState::Switcher {
-                        generation: current,
-                        loading,
-                        error,
-                        ..
-                    } = &mut self.overlay
-                        && *current == generation
+                    if switcher_accepts_discovery_generation(&self.overlay, generation)
+                        && let OverlayState::Switcher { loading, error, .. } = &mut self.overlay
                     {
+                        // A list response is scoped to the switcher generation
+                        // that initiated it. In particular, an older response
+                        // must not overwrite a reopened switcher's newer view.
+                        self.session_rows = sessions;
                         *loading = false;
                         *error = None;
+                        shell_changed = true;
                     }
-                    shell_changed = true;
                 }
                 WorkerUpdate::SessionTerminated {
                     generation,
@@ -1712,6 +1710,16 @@ fn tab_title(title: &str, session_id: SessionId) -> String {
     }
 }
 
+fn switcher_accepts_discovery_generation(overlay: &OverlayState, generation: u64) -> bool {
+    matches!(
+        overlay,
+        OverlayState::Switcher {
+            generation: current,
+            ..
+        } if *current == generation
+    )
+}
+
 fn key_sample(key: &str, modifiers: gpui::Modifiers, held: bool) -> KeySample {
     KeySample {
         key: key.to_owned(),
@@ -1745,5 +1753,27 @@ mod tests {
             error: "closed".to_owned(),
         };
         assert_eq!(update_pane_id(&update), None);
+    }
+
+    #[test]
+    fn stale_discovery_generation_cannot_replace_a_reopened_switcher_result() {
+        let current_generation = 2;
+        let stale_generation = 1;
+        let overlay = OverlayState::Switcher {
+            query: String::new(),
+            selected: 0,
+            generation: current_generation,
+            loading: true,
+            error: None,
+        };
+
+        assert!(switcher_accepts_discovery_generation(
+            &overlay,
+            current_generation
+        ));
+        assert!(!switcher_accepts_discovery_generation(
+            &overlay,
+            stale_generation
+        ));
     }
 }
