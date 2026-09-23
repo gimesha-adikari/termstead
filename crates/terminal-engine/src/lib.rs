@@ -354,6 +354,7 @@ impl EngineHandle {
             revision: metadata.revision,
             size: metadata.size,
             title: metadata.title.clone(),
+            control_state: terminal_core::SessionControlState::Detached,
         }
     }
 
@@ -455,7 +456,12 @@ impl EngineHandle {
     }
 
     pub fn shutdown(&self) -> Result<(), EngineError> {
-        self.send_event_loop_message(Msg::Shutdown)
+        self.send_event_loop_message(Msg::Shutdown)?;
+        self.metadata
+            .lock()
+            .expect("engine metadata mutex poisoned")
+            .lifecycle = SessionLifecycle::Exited;
+        Ok(())
     }
 }
 

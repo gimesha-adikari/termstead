@@ -1,4 +1,9 @@
+use terminal_core::SessionId;
+
+use crate::shell::model::PaneId;
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[allow(dead_code)]
 pub enum AppCommand {
     NewTab,
     SplitRight,
@@ -12,6 +17,12 @@ pub enum AppCommand {
     FocusPane(Direction),
     ResizePane(Direction, ResizeStep),
     Paste,
+    OpenSessionSwitcher,
+    AttachSession(SessionId),
+    DetachSession(PaneId),
+    TerminateSession(SessionId),
+    CancelOverlay,
+    ConfirmTerminate(SessionId),
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -101,7 +112,7 @@ impl CommandRouter {
     pub fn release_is_consumed(key: &str) -> bool {
         matches!(
             key.to_ascii_lowercase().as_str(),
-            "t" | "e" | "o" | "w" | "pagedown" | "pageup" | "]" | "[" | "v"
+            "t" | "e" | "o" | "w" | "pagedown" | "pageup" | "]" | "[" | "v" | " " | "space"
         )
     }
 
@@ -138,6 +149,8 @@ impl CommandRouter {
             Some(AppCommand::FocusPreviousPane)
         } else if exact(true, true, false, false, false) && key == "v" {
             Some(AppCommand::Paste)
+        } else if exact(true, true, false, false, false) && (key == " " || key == "space") {
+            Some(AppCommand::OpenSessionSwitcher)
         } else {
             None
         }?;
@@ -225,6 +238,42 @@ pub fn command_metadata(command: AppCommand) -> CommandMetadata {
             label: "Paste",
             shortcut: "Ctrl+Shift+V",
             availability: Availability::ActiveTab,
+            repeat: RepeatPolicy::Never,
+        },
+        AppCommand::OpenSessionSwitcher => CommandMetadata {
+            label: "Open Sessions",
+            shortcut: "Ctrl+Shift+Space",
+            availability: Availability::Always,
+            repeat: RepeatPolicy::Never,
+        },
+        AppCommand::AttachSession(_) => CommandMetadata {
+            label: "Attach Session",
+            shortcut: "command-only",
+            availability: Availability::Always,
+            repeat: RepeatPolicy::Never,
+        },
+        AppCommand::DetachSession(_) => CommandMetadata {
+            label: "Detach Session",
+            shortcut: "command-only",
+            availability: Availability::ActiveTab,
+            repeat: RepeatPolicy::Never,
+        },
+        AppCommand::TerminateSession(_) => CommandMetadata {
+            label: "Terminate Session",
+            shortcut: "confirmation-only",
+            availability: Availability::Always,
+            repeat: RepeatPolicy::Never,
+        },
+        AppCommand::CancelOverlay => CommandMetadata {
+            label: "Cancel Overlay",
+            shortcut: "Escape",
+            availability: Availability::Always,
+            repeat: RepeatPolicy::Never,
+        },
+        AppCommand::ConfirmTerminate(_) => CommandMetadata {
+            label: "Confirm Terminate",
+            shortcut: "confirmation-only",
+            availability: Availability::Always,
             repeat: RepeatPolicy::Never,
         },
     }
@@ -380,5 +429,24 @@ mod tests {
             command_metadata(AppCommand::ClosePane).shortcut,
             "Ctrl+Shift+W"
         );
+    }
+
+    #[test]
+    fn session_switcher_has_only_the_explicit_default_shortcut() {
+        let modifiers = ModifierSet {
+            control: true,
+            shift: true,
+            ..Default::default()
+        };
+        let available = CommandAvailability::default();
+        assert_eq!(
+            CommandRouter::command_for_key(&sample(" ", modifiers), available),
+            Some(AppCommand::OpenSessionSwitcher)
+        );
+        assert_eq!(
+            command_metadata(AppCommand::TerminateSession(SessionId([1; 16]))).shortcut,
+            "confirmation-only"
+        );
+        assert!(!CommandRouter::release_is_consumed("x"));
     }
 }

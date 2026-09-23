@@ -5,9 +5,13 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
+use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use terminal_core::{ClientHello, DaemonHello, ErrorCode, ErrorResponse};
+use terminal_core::{
+    ClientHello, DaemonHello, ErrorCode, ErrorResponse, GridSize, ListSessionsResponse, SessionId,
+    SessionLifecycle, SessionSummary,
+};
 use thiserror::Error;
 
 pub mod transport;
@@ -19,7 +23,7 @@ pub use transport::{
 
 pub const FRAME_MAGIC: u32 = 0x5445_524d;
 pub const PROTOCOL_MAJOR: u16 = 1;
-pub const PREVIOUS_PROTOCOL_MINOR: u16 = 1;
+pub const PREVIOUS_PROTOCOL_MINOR: u16 = 2;
 pub const PROTOCOL_MINOR: u16 = PREVIOUS_PROTOCOL_MINOR + 1;
 pub const MIN_PROTOCOL_MINOR: u16 = 0;
 pub const MAX_FRAME_BODY: usize = 16 * 1024 * 1024;
@@ -32,6 +36,7 @@ pub const CAP_PASTE_V1: u64 = 1 << 2;
 pub const CAP_FOCUS_INPUT_V1: u64 = 1 << 3;
 pub const CAP_MOUSE_INPUT_V1: u64 = 1 << 4;
 pub const CAP_RENDER_READY_EVENTS_V1: u64 = 1 << 5;
+pub const CAP_SESSION_LIFECYCLE_V1: u64 = 1 << 6;
 
 pub const CAPABILITIES_V1: u64 = CAP_RENDER_DELTA_V1
     | CAP_SEMANTIC_KEY_INPUT_V1
@@ -40,6 +45,18 @@ pub const CAPABILITIES_V1: u64 = CAP_RENDER_DELTA_V1
     | CAP_MOUSE_INPUT_V1;
 
 pub const CAPABILITIES_V2: u64 = CAPABILITIES_V1 | CAP_RENDER_READY_EVENTS_V1;
+pub const CAPABILITIES_V3: u64 = CAPABILITIES_V2 | CAP_SESSION_LIFECYCLE_V1;
+
+#[must_use]
+pub const fn capabilities_for_minor(minor: u16) -> u64 {
+    if minor >= PROTOCOL_MINOR {
+        CAPABILITIES_V3
+    } else if minor >= PREVIOUS_PROTOCOL_MINOR {
+        CAPABILITIES_V2
+    } else {
+        CAPABILITIES_V1
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FrameHeader {
@@ -159,6 +176,44 @@ pub fn decode_body<T: DeserializeOwned>(body: &[u8]) -> Result<T, FrameError> {
     postcard::from_bytes(body).map_err(|error| FrameError::Deserialize(error.to_string()))
 }
 
+#[derive(Deserialize, Serialize)]
+struct LegacySessionSummary {
+    session_id: SessionId,
+    lifecycle: SessionLifecycle,
+    revision: terminal_core::Revision,
+    size: GridSize,
+    title: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct LegacyListSessionsResponse {
+    sessions: Vec<LegacySessionSummary>,
+}
+
+pub fn decode_list_sessions_response(
+    body: &[u8],
+    extended_metadata: bool,
+) -> Result<ListSessionsResponse, FrameError> {
+    if extended_metadata {
+        return decode_body(body);
+    }
+    let legacy: LegacyListSessionsResponse = decode_body(body)?;
+    Ok(ListSessionsResponse {
+        sessions: legacy
+            .sessions
+            .into_iter()
+            .map(|summary| SessionSummary {
+                session_id: summary.session_id,
+                lifecycle: summary.lifecycle,
+                revision: summary.revision,
+                size: summary.size,
+                title: summary.title,
+                control_state: Default::default(),
+            })
+            .collect(),
+    })
+}
+
 pub fn write_message<W: Write, T: Serialize>(
     writer: &mut W,
     kind: MessageKind,
@@ -222,6 +277,8 @@ pub enum MessageKind {
     BellEvent = 52,
     RenderDeltaEvent = 53,
     RenderReadyEvent = 54,
+    TerminateSessionRequest = 55,
+    TerminateSessionResponse = 56,
 }
 
 impl TryFrom<u16> for MessageKind {
@@ -265,6 +322,8 @@ impl TryFrom<u16> for MessageKind {
             52 => Self::BellEvent,
             53 => Self::RenderDeltaEvent,
             54 => Self::RenderReadyEvent,
+            55 => Self::TerminateSessionRequest,
+            56 => Self::TerminateSessionResponse,
             _ => return Err(UnknownMessageKind(value)),
         };
         Ok(kind)
@@ -465,6 +524,14 @@ impl Client {
                     actual: kind,
                 });
             }
+            if response_kind == MessageKind::ListSessionsResponse
+                && self.daemon_capabilities & CAP_SESSION_LIFECYCLE_V1 == 0
+            {
+                return Ok(decode_body(&encode_body(&decode_list_sessions_response(
+                    &frame.body,
+                    false,
+                )?)?)?);
+            }
             return Ok(decode_body(&frame.body)?);
         }
     }
@@ -491,7 +558,9 @@ fn remote_error(body: &[u8]) -> Result<ClientError, ClientError> {
 mod tests {
     use super::*;
     use std::io::Cursor;
-    use terminal_core::{ClientHello, RenderReadyEvent, Revision, SessionId};
+    use terminal_core::{
+        ClientHello, GridSize, RenderReadyEvent, Revision, SessionId, SessionLifecycle,
+    };
 
     #[test]
     fn frame_header_encoding_and_decoding() {
@@ -589,6 +658,8 @@ mod tests {
             MessageKind::try_from(53).unwrap(),
             MessageKind::RenderDeltaEvent
         );
+        assert_eq!(MessageKind::TerminateSessionRequest as u16, 55);
+        assert_eq!(MessageKind::TerminateSessionResponse as u16, 56);
     }
 
     #[test]
@@ -628,7 +699,7 @@ mod tests {
     fn protocol_minor_increments_without_changing_major() {
         assert_eq!(PROTOCOL_MAJOR, 1);
         assert_eq!(PROTOCOL_MINOR, PREVIOUS_PROTOCOL_MINOR + 1);
-        assert_eq!(PREVIOUS_PROTOCOL_MINOR, 1);
+        assert_eq!(PREVIOUS_PROTOCOL_MINOR, 2);
     }
 
     #[test]
@@ -647,5 +718,33 @@ mod tests {
         assert_eq!(CAPABILITIES_V1 & CAP_RENDER_READY_EVENTS_V1, 0);
         assert_eq!(MessageKind::RenderDeltaEvent as u16, 53);
         assert_eq!(MessageKind::RenderReadyEvent as u16, 54);
+    }
+
+    #[test]
+    fn current_summary_decoder_accepts_legacy_list_payloads() {
+        let session_id = SessionId([7; 16]);
+        let encoded = encode_body(&LegacyListSessionsResponse {
+            sessions: (0..25_u8)
+                .map(|index| LegacySessionSummary {
+                    session_id: if index == 7 {
+                        session_id
+                    } else {
+                        SessionId([index; 16])
+                    },
+                    lifecycle: SessionLifecycle::Running,
+                    revision: Revision(u64::from(index)),
+                    size: GridSize::default(),
+                    title: format!("legacy-{index}"),
+                })
+                .collect(),
+        })
+        .unwrap();
+        let response = decode_list_sessions_response(&encoded, false).unwrap();
+        assert_eq!(response.sessions.len(), 25);
+        assert_eq!(response.sessions[7].session_id, session_id);
+        assert_eq!(
+            response.sessions[0].control_state,
+            terminal_core::SessionControlState::Detached
+        );
     }
 }

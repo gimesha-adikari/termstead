@@ -24,7 +24,7 @@ use gpui::{
 use gpui::{ClipboardReadCancellation, ClipboardReadError, ClipboardReadOptions};
 use terminal_core::{
     CellWire, ColorWire, CursorWire, FullSnapshot, GridSize, KeyInput, MouseButton, MouseButtons,
-    MouseEventKind, MouseInput, RenderDelta, Revision, SessionId,
+    MouseEventKind, MouseInput, RenderDelta, Revision, SessionId, SessionLifecycle, SessionSummary,
 };
 use termstead_terminal_render::{
     GridGeometry, KeyEventSample, KeyModifierSample, PaintStats, TerminalModel,
@@ -775,6 +775,14 @@ enum WorkerCommand {
     Focus(bool),
     Mouse(MouseInput),
     Resize(GridSize),
+    ListSessions {
+        generation: u64,
+    },
+    AttachSession(SessionId),
+    TerminateSession {
+        session_id: SessionId,
+        generation: u64,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -806,6 +814,21 @@ enum WorkerUpdate {
     },
     Disconnected {
         pane_id: Option<PaneId>,
+        error: String,
+    },
+    SessionList {
+        generation: u64,
+        sessions: Vec<SessionSummary>,
+    },
+    SessionTerminated {
+        generation: u64,
+        session_id: SessionId,
+        lifecycle: SessionLifecycle,
+        revision: Revision,
+    },
+    SessionActionFailed {
+        generation: u64,
+        session_id: Option<SessionId>,
         error: String,
     },
 }

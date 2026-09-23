@@ -4,10 +4,12 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, AppContext, Context, Entity, IntoElement, KeyDownEvent, KeyUpEvent, Render,
-    SharedString, Window, div, prelude::*, px, relative, rgb,
+    AnyElement, AppContext, Context, Entity, FocusHandle, IntoElement, KeyDownEvent, KeyUpEvent,
+    Render, SharedString, Window, div, prelude::*, px, relative, rgb,
 };
-use terminal_core::{FullSnapshot, SessionId};
+use terminal_core::{
+    FullSnapshot, SessionControlState, SessionId, SessionLifecycle, SessionSummary,
+};
 
 use super::{
     AppArgs, BenchmarkConfig, TabAcceptanceAction, TabAcceptanceMetrics, TermsteadView,
@@ -51,6 +53,25 @@ struct PendingSplit {
     activate: bool,
 }
 
+#[derive(Clone, Debug)]
+enum OverlayState {
+    Closed,
+    Switcher {
+        query: String,
+        selected: usize,
+        generation: u64,
+        loading: bool,
+        error: Option<String>,
+    },
+    ConfirmTerminate {
+        session_id: SessionId,
+        generation: u64,
+        title: String,
+        waiting: bool,
+        error: Option<String>,
+    },
+}
+
 pub struct WindowShell {
     worker: WorkerHandle,
     workspace: WorkspaceState,
@@ -63,6 +84,12 @@ pub struct WindowShell {
     started: Instant,
     consumed_key: Option<String>,
     status: Option<String>,
+    overlay_focus: FocusHandle,
+    overlay: OverlayState,
+    session_rows: Vec<SessionSummary>,
+    overlay_return_pane: Option<PaneId>,
+    pending_attaches: HashMap<PaneId, SessionId>,
+    next_overlay_generation: u64,
 }
 
 impl WindowShell {
@@ -121,6 +148,12 @@ impl WindowShell {
             started,
             consumed_key: None,
             status: None,
+            overlay_focus: cx.focus_handle(),
+            overlay: OverlayState::Closed,
+            session_rows: Vec::new(),
+            overlay_return_pane: None,
+            pending_attaches: HashMap::new(),
+            next_overlay_generation: 0,
         }
     }
 
@@ -159,6 +192,80 @@ impl WindowShell {
                     eprintln!("termstead: terminal binding failed: {error}");
                     shell_changed = true;
                 }
+                WorkerUpdate::SessionList {
+                    generation,
+                    sessions,
+                } => {
+                    if switcher_accepts_discovery_generation(&self.overlay, generation)
+                        && let OverlayState::Switcher { loading, error, .. } = &mut self.overlay
+                    {
+                        // A list response is scoped to the switcher generation
+                        // that initiated it. In particular, an older response
+                        // must not overwrite a reopened switcher's newer view.
+                        self.session_rows = sessions;
+                        *loading = false;
+                        *error = None;
+                        shell_changed = true;
+                    }
+                }
+                WorkerUpdate::SessionTerminated {
+                    generation,
+                    session_id,
+                    lifecycle,
+                    revision,
+                } => {
+                    if let OverlayState::ConfirmTerminate {
+                        generation: current,
+                        waiting,
+                        ..
+                    } = &mut self.overlay
+                        && *current == generation
+                    {
+                        *waiting = false;
+                    }
+                    if lifecycle != SessionLifecycle::Exited {
+                        self.status = Some(format!(
+                            "termination requested at revision {}; waiting for terminald to report exit",
+                            revision.0
+                        ));
+                    } else {
+                        self.status = Some("session terminated".to_owned());
+                    }
+                    if let Some(pane_id) = self.workspace.pane_for_session(session_id) {
+                        self.close_pane(pane_id, window, cx);
+                    }
+                    self.close_overlay(window, cx);
+                    self.next_overlay_generation = self.next_overlay_generation.wrapping_add(1);
+                    let generation = self.next_overlay_generation;
+                    let _ = self
+                        .worker
+                        .send_global(WorkerCommand::ListSessions { generation });
+                    shell_changed = true;
+                }
+                WorkerUpdate::SessionActionFailed {
+                    generation,
+                    session_id,
+                    error,
+                } => {
+                    match &mut self.overlay {
+                        OverlayState::Switcher {
+                            generation: current,
+                            error: target,
+                            ..
+                        }
+                        | OverlayState::ConfirmTerminate {
+                            generation: current,
+                            error: target,
+                            ..
+                        } if *current == generation => {
+                            *target = Some(error.clone());
+                        }
+                        _ => {}
+                    }
+                    self.status = Some(error);
+                    let _ = session_id;
+                    shell_changed = true;
+                }
                 update @ (WorkerUpdate::Snapshot { .. }
                 | WorkerUpdate::Deltas { .. }
                 | WorkerUpdate::Error { .. }
@@ -195,6 +302,7 @@ impl WindowShell {
         let Some(activate) = self.pending_tabs.remove(&pane_id) else {
             return;
         };
+        self.pending_attaches.remove(&pane_id);
         let activate = activate || self.workspace.active_tab_id().is_none();
         if activate {
             self.blur_and_hide_active_tab(window, cx);
@@ -326,6 +434,53 @@ impl WindowShell {
             self.pending_tabs.remove(&pane_id);
             self.status = Some("unable to request a new terminal".to_owned());
         }
+    }
+
+    fn request_attach_session(
+        &mut self,
+        session_id: SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(pane_id) = self.workspace.pane_for_session(session_id) {
+            self.focus_pane(pane_id, window, cx);
+            return;
+        }
+        let pane_id = PaneId::new();
+        for activate in self.pending_tabs.values_mut() {
+            *activate = false;
+        }
+        self.pending_tabs.insert(pane_id, true);
+        self.pending_attaches.insert(pane_id, session_id);
+        if !self
+            .worker
+            .send(pane_id, WorkerCommand::AttachSession(session_id))
+        {
+            self.pending_tabs.remove(&pane_id);
+            self.pending_attaches.remove(&pane_id);
+            self.status = Some("unable to attach the selected session".to_owned());
+        }
+    }
+
+    fn activate_session_by_id(
+        &mut self,
+        session_id: SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let selected = if let OverlayState::Switcher { query, .. } = &self.overlay {
+            self.filtered_sessions(query)
+                .iter()
+                .position(|session| session.session_id == session_id)
+        } else {
+            None
+        };
+        if let Some(index) = selected
+            && let OverlayState::Switcher { selected, .. } = &mut self.overlay
+        {
+            *selected = index;
+        }
+        self.activate_selected_session(window, cx);
     }
 
     fn request_split(&mut self, axis: SplitAxis) {
@@ -520,6 +675,211 @@ impl WindowShell {
         cx.notify();
     }
 
+    fn open_session_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.overlay, OverlayState::Closed) {
+            return;
+        }
+        self.overlay_return_pane = self.active_pane_id();
+        if let Some(pane_id) = self.overlay_return_pane
+            && let Some(runtime) = self.runtime_for_pane(pane_id)
+        {
+            runtime.terminal.update(cx, |view, _| view.blur_terminal());
+        }
+        self.next_overlay_generation = self.next_overlay_generation.wrapping_add(1);
+        let generation = self.next_overlay_generation;
+        self.overlay = OverlayState::Switcher {
+            query: String::new(),
+            selected: 0,
+            generation,
+            loading: true,
+            error: None,
+        };
+        let _ = self
+            .worker
+            .send_global(WorkerCommand::ListSessions { generation });
+        self.overlay_focus.focus(window);
+        cx.notify();
+    }
+
+    fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.overlay, OverlayState::Closed) {
+            return;
+        }
+        let return_pane = self.overlay_return_pane.take();
+        self.overlay = OverlayState::Closed;
+        if let Some(pane_id) = return_pane
+            && self.workspace.pane_by_id(pane_id).is_some()
+        {
+            self.focus_pane(pane_id, window, cx);
+        } else if let Some(pane_id) = self.active_pane_id()
+            && let Some(runtime) = self.runtime_for_pane(pane_id)
+        {
+            runtime
+                .terminal
+                .update(cx, |view, _| view.focus_terminal(window));
+        }
+        cx.notify();
+    }
+
+    fn filtered_sessions(&self, query: &str) -> Vec<SessionSummary> {
+        let query = query.trim().to_ascii_lowercase();
+        self.session_rows
+            .iter()
+            .filter(|session| {
+                query.is_empty()
+                    || session.title.to_ascii_lowercase().contains(&query)
+                    || session.session_id.to_string().contains(&query)
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn selected_session(&self) -> Option<SessionSummary> {
+        let OverlayState::Switcher {
+            query, selected, ..
+        } = &self.overlay
+        else {
+            return None;
+        };
+        self.filtered_sessions(query).into_iter().nth(*selected)
+    }
+
+    fn open_terminate_confirmation(&mut self) {
+        let Some(session) = self.selected_session() else {
+            return;
+        };
+        self.next_overlay_generation = self.next_overlay_generation.wrapping_add(1);
+        self.overlay = OverlayState::ConfirmTerminate {
+            session_id: session.session_id,
+            generation: self.next_overlay_generation,
+            title: tab_title(&session.title, session.session_id),
+            waiting: false,
+            error: None,
+        };
+    }
+
+    fn activate_selected_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.selected_session() else {
+            self.status = Some("no terminal session matches the filter".to_owned());
+            return;
+        };
+        if session.lifecycle == SessionLifecycle::Exited {
+            self.status = Some("the selected session has exited".to_owned());
+            if let OverlayState::Switcher { error, .. } = &mut self.overlay {
+                *error = Some("Exited sessions cannot be attached".to_owned());
+            }
+            return;
+        }
+        if session.control_state == SessionControlState::Controlled
+            && self
+                .workspace
+                .pane_for_session(session.session_id)
+                .is_none()
+        {
+            self.status = Some("the selected session is controlled elsewhere".to_owned());
+            if let OverlayState::Switcher { error, .. } = &mut self.overlay {
+                *error =
+                    Some("Controlled elsewhere; detach it from the other client first".to_owned());
+            }
+            return;
+        }
+        if let Some(pane_id) = self.workspace.pane_for_session(session.session_id) {
+            self.overlay_return_pane = None;
+            self.focus_pane(pane_id, window, cx);
+            self.close_overlay(window, cx);
+            return;
+        }
+        self.request_attach_session(session.session_id, window, cx);
+        self.close_overlay(window, cx);
+    }
+
+    fn confirm_termination(&mut self) {
+        let OverlayState::ConfirmTerminate {
+            session_id,
+            generation,
+            waiting,
+            ..
+        } = &mut self.overlay
+        else {
+            return;
+        };
+        if *waiting {
+            return;
+        }
+        *waiting = true;
+        let session_id = *session_id;
+        let generation = *generation;
+        if !self.worker.send_global(WorkerCommand::TerminateSession {
+            session_id,
+            generation,
+        }) {
+            *waiting = false;
+            self.status = Some("unable to request session termination".to_owned());
+        }
+    }
+
+    fn on_overlay_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = event.keystroke.key.to_ascii_lowercase();
+        let filtered_count = if let OverlayState::Switcher { query, .. } = &self.overlay {
+            Some(self.filtered_sessions(query).len())
+        } else {
+            None
+        };
+        match &mut self.overlay {
+            OverlayState::Closed => false,
+            OverlayState::Switcher {
+                query, selected, ..
+            } => {
+                match key.as_str() {
+                    "escape" => self.close_overlay(window, cx),
+                    "enter" => self.activate_selected_session(window, cx),
+                    "arrowdown" | "down" => {
+                        let count = filtered_count.unwrap_or_default();
+                        if count > 0 {
+                            *selected = (*selected + 1).min(count - 1);
+                        }
+                        cx.notify();
+                    }
+                    "arrowup" | "up" => {
+                        *selected = selected.saturating_sub(1);
+                        cx.notify();
+                    }
+                    "backspace" => {
+                        query.pop();
+                        *selected = 0;
+                        cx.notify();
+                    }
+                    "delete" | "x" => self.open_terminate_confirmation(),
+                    _ => {
+                        if !event.keystroke.modifiers.control
+                            && !event.keystroke.modifiers.alt
+                            && !event.keystroke.modifiers.platform
+                            && let Some(character) = event.keystroke.key_char.as_deref()
+                        {
+                            query.push_str(character);
+                            *selected = 0;
+                            cx.notify();
+                        }
+                    }
+                }
+                true
+            }
+            OverlayState::ConfirmTerminate { waiting, .. } => {
+                match key.as_str() {
+                    "escape" => self.close_overlay(window, cx),
+                    "enter" if !*waiting => self.confirm_termination(),
+                    _ => {}
+                }
+                true
+            }
+        }
+    }
+
     fn dispatch_command(
         &mut self,
         command: AppCommand,
@@ -562,6 +922,34 @@ impl WindowShell {
                     runtime
                         .terminal
                         .update(cx, |view, cx| view.paste_clipboard(window, cx));
+                }
+            }
+            AppCommand::OpenSessionSwitcher => self.open_session_switcher(window, cx),
+            AppCommand::AttachSession(session_id) => {
+                self.request_attach_session(session_id, window, cx);
+            }
+            AppCommand::DetachSession(pane_id) => self.close_pane(pane_id, window, cx),
+            AppCommand::TerminateSession(session_id) => {
+                self.next_overlay_generation = self.next_overlay_generation.wrapping_add(1);
+                self.overlay = OverlayState::ConfirmTerminate {
+                    session_id,
+                    generation: self.next_overlay_generation,
+                    title: tab_title("", session_id),
+                    waiting: false,
+                    error: None,
+                };
+                self.overlay_focus.focus(window);
+                cx.notify();
+            }
+            AppCommand::CancelOverlay => self.close_overlay(window, cx),
+            AppCommand::ConfirmTerminate(session_id) => {
+                if let OverlayState::ConfirmTerminate {
+                    session_id: current,
+                    ..
+                } = self.overlay
+                    && current == session_id
+                {
+                    self.confirm_termination();
                 }
             }
         }
@@ -763,6 +1151,10 @@ impl WindowShell {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.on_overlay_key_down(event, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         let sample = key_sample(
             &event.keystroke.key,
             event.keystroke.modifiers,
@@ -779,6 +1171,10 @@ impl WindowShell {
     }
 
     fn on_key_up(&mut self, event: &KeyUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.overlay, OverlayState::Closed) {
+            cx.stop_propagation();
+            return;
+        }
         let key = event.keystroke.key.to_ascii_lowercase();
         if CommandRouter::release_is_consumed(&key)
             && self.consumed_key.as_deref() == Some(key.as_str())
@@ -876,6 +1272,168 @@ impl WindowShell {
                     });
                 })
                 .child("+")
+                .into_any_element(),
+        )
+    }
+
+    fn session_status(&self, session: &SessionSummary) -> &'static str {
+        if self
+            .workspace
+            .pane_for_session(session.session_id)
+            .is_some()
+        {
+            "Open here"
+        } else if session.lifecycle == SessionLifecycle::Exited {
+            "Exited"
+        } else if session.control_state == SessionControlState::Controlled {
+            "Controlled elsewhere"
+        } else if session.control_state == SessionControlState::Observed {
+            "Attached elsewhere"
+        } else {
+            "Available"
+        }
+    }
+
+    fn render_overlay(&self, shell: Entity<Self>) -> Option<AnyElement> {
+        let overlay = match &self.overlay {
+            OverlayState::Closed => return None,
+            OverlayState::Switcher {
+                query,
+                selected,
+                loading,
+                error,
+                ..
+            } => {
+                let sessions = self.filtered_sessions(query);
+                let mut rows = div().w_full().flex().flex_col().gap_1();
+                if *loading && sessions.is_empty() {
+                    rows = rows.child(div().text_color(rgb(0xa8b3c2)).child("Loading sessions…"));
+                } else if sessions.is_empty() {
+                    rows = rows.child(
+                        div()
+                            .text_color(rgb(0xa8b3c2))
+                            .child("No existing sessions match this filter"),
+                    );
+                } else {
+                    for (index, session) in sessions.iter().enumerate() {
+                        let session_id = session.session_id;
+                        let selected_row = index == *selected;
+                        let title = tab_title(&session.title, session_id);
+                        let detail = format!("{} · {}", self.session_status(session), session_id);
+                        let row_shell = shell.clone();
+                        let row = div()
+                            .id(SharedString::from(format!("session-{}", session_id)))
+                            .w_full()
+                            .p_2()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .on_click(move |_, window, cx| {
+                                row_shell.update(cx, |shell, cx| {
+                                    shell.activate_session_by_id(session_id, window, cx);
+                                    shell.close_overlay(window, cx);
+                                });
+                            })
+                            .child(div().text_color(rgb(0xf1f5f9)).child(title))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(0x94a3b8))
+                                    .child(detail),
+                            );
+                        rows = rows.child(if selected_row {
+                            row.bg(rgb(0x273241))
+                        } else {
+                            row
+                        });
+                    }
+                }
+                let message = error.clone().unwrap_or_else(|| {
+                    "Enter attach · ↑/↓ select · type to filter · Delete terminate · Esc close"
+                        .to_owned()
+                });
+                div()
+                    .w(px(640.0))
+                    .overflow_hidden()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(0x475569))
+                    .bg(rgb(0x111827))
+                    .p_3()
+                    .child(
+                        div()
+                            .text_size(px(18.0))
+                            .text_color(rgb(0xf8fafc))
+                            .child("Open terminal session"),
+                    )
+                    .child(div().mt_2().mb_2().text_color(rgb(0x93c5fd)).child(
+                        if query.is_empty() {
+                            "Type to filter by title or session id".to_owned()
+                        } else {
+                            format!("Filter: {query}")
+                        },
+                    ))
+                    .child(rows)
+                    .child(
+                        div()
+                            .mt_2()
+                            .text_size(px(12.0))
+                            .text_color(rgb(0xfbbf24))
+                            .child(message),
+                    )
+            }
+            OverlayState::ConfirmTerminate {
+                title,
+                waiting,
+                error,
+                ..
+            } => {
+                let message = error.clone().unwrap_or_else(|| {
+                    if *waiting {
+                        "Waiting for terminald to confirm exit…".to_owned()
+                    } else {
+                        "This permanently terminates the daemon-owned session.".to_owned()
+                    }
+                });
+                div()
+                    .w(px(520.0))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(0x7f1d1d))
+                    .bg(rgb(0x1f1111))
+                    .p_4()
+                    .child(
+                        div()
+                            .text_size(px(18.0))
+                            .text_color(rgb(0xfef2f2))
+                            .child("Terminate terminal session?"),
+                    )
+                    .child(div().mt_2().text_color(rgb(0xfca5a5)).child(title.clone()))
+                    .child(
+                        div()
+                            .mt_2()
+                            .text_size(px(12.0))
+                            .text_color(rgb(0xfbbf24))
+                            .child(message),
+                    )
+                    .child(div().mt_3().text_color(rgb(0xe2e8f0)).child(if *waiting {
+                        "Escape cancels the overlay".to_owned()
+                    } else {
+                        "Enter confirms · Escape cancels".to_owned()
+                    }))
+            }
+        };
+        Some(
+            div()
+                .size_full()
+                .absolute()
+                .top_0()
+                .left_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgb(0x020617))
+                .track_focus(&self.overlay_focus)
+                .child(overlay)
                 .into_any_element(),
         )
     }
@@ -1034,7 +1592,7 @@ impl Render for WindowShell {
             let content = self.render_node(
                 tab.root(),
                 tab.id(),
-                shell,
+                shell.clone(),
                 bounds,
                 min_width,
                 min_height,
@@ -1046,6 +1604,8 @@ impl Render for WindowShell {
                 .status
                 .as_deref()
                 .unwrap_or("No terminal open — press Ctrl+Shift+T or click +");
+            let new_shell = shell.clone();
+            let sessions_shell = shell.clone();
             root = root.child(
                 div()
                     .flex_1()
@@ -1055,8 +1615,72 @@ impl Render for WindowShell {
                     .justify_center()
                     .bg(rgb(0x0f141a))
                     .text_color(rgb(0xa8b3c2))
-                    .child(message.to_owned()),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap_3()
+                            .child(message.to_owned())
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("empty-new-terminal")
+                                            .px(px(12.0))
+                                            .py(px(6.0))
+                                            .rounded_sm()
+                                            .bg(rgb(0x273241))
+                                            .text_color(rgb(0xf1f5f9))
+                                            .cursor_pointer()
+                                            .on_click(move |_, window, cx| {
+                                                new_shell.update(cx, |shell, cx| {
+                                                    shell.dispatch_command(
+                                                        AppCommand::NewTab,
+                                                        None,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            })
+                                            .child("New Terminal"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("empty-existing-sessions")
+                                            .px(px(12.0))
+                                            .py(px(6.0))
+                                            .rounded_sm()
+                                            .border_1()
+                                            .border_color(rgb(0x475569))
+                                            .text_color(rgb(0xe2e8f0))
+                                            .cursor_pointer()
+                                            .on_click(move |_, window, cx| {
+                                                sessions_shell.update(cx, |shell, cx| {
+                                                    shell.dispatch_command(
+                                                        AppCommand::OpenSessionSwitcher,
+                                                        None,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            })
+                                            .child("Existing Sessions"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(0x94a3b8))
+                                    .child("Ctrl+Shift+Space opens the session switcher"),
+                            ),
+                    ),
             );
+        }
+        if let Some(overlay) = self.render_overlay(shell.clone()) {
+            root = root.child(overlay);
         }
         root
     }
@@ -1071,6 +1695,9 @@ fn update_pane_id(update: &WorkerUpdate) -> Option<PaneId> {
         WorkerUpdate::BindingReady { pane_id, .. }
         | WorkerUpdate::Title { pane_id, .. }
         | WorkerUpdate::BindingFailed { pane_id, .. } => Some(*pane_id),
+        WorkerUpdate::SessionList { .. }
+        | WorkerUpdate::SessionTerminated { .. }
+        | WorkerUpdate::SessionActionFailed { .. } => None,
     }
 }
 
@@ -1081,6 +1708,16 @@ fn tab_title(title: &str, session_id: SessionId) -> String {
     } else {
         title.chars().take(32).collect()
     }
+}
+
+fn switcher_accepts_discovery_generation(overlay: &OverlayState, generation: u64) -> bool {
+    matches!(
+        overlay,
+        OverlayState::Switcher {
+            generation: current,
+            ..
+        } if *current == generation
+    )
 }
 
 fn key_sample(key: &str, modifiers: gpui::Modifiers, held: bool) -> KeySample {
@@ -1116,5 +1753,27 @@ mod tests {
             error: "closed".to_owned(),
         };
         assert_eq!(update_pane_id(&update), None);
+    }
+
+    #[test]
+    fn stale_discovery_generation_cannot_replace_a_reopened_switcher_result() {
+        let current_generation = 2;
+        let stale_generation = 1;
+        let overlay = OverlayState::Switcher {
+            query: String::new(),
+            selected: 0,
+            generation: current_generation,
+            loading: true,
+            error: None,
+        };
+
+        assert!(switcher_accepts_discovery_generation(
+            &overlay,
+            current_generation
+        ));
+        assert!(!switcher_accepts_discovery_generation(
+            &overlay,
+            stale_generation
+        ));
     }
 }

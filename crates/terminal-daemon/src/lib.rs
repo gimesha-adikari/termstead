@@ -21,12 +21,13 @@ use terminal_core::{
     ErrorResponse, FocusChangedRequest, FullSnapshot, InputDispatchResponse, KeyInputRequest,
     ListSessionsRequest, ListSessionsResponse, MouseInputRequest, PasteRequest,
     ReleaseControlRequest, ReleaseControlResponse, RenderDelta, RenderReadyEvent,
-    RequestDeltasRequest, ResizeRequest, ResizeResponse, SessionId, SessionSummary,
-    SnapshotRequest, SnapshotResponse, TextInputRequest, TextInputResponse, TitleChangedEvent,
+    RequestDeltasRequest, ResizeRequest, ResizeResponse, SessionControlState, SessionId,
+    SessionSummary, SnapshotRequest, SnapshotResponse, TerminateSessionRequest,
+    TerminateSessionResponse, TextInputRequest, TextInputResponse, TitleChangedEvent,
 };
 use terminal_engine::{Engine, EngineError, EngineEvent, EngineHandle};
 use terminal_ipc::{
-    CAPABILITIES_V1, CAPABILITIES_V2, FrameError, MIN_PROTOCOL_MINOR, MessageKind, PROTOCOL_MINOR,
+    FrameError, MIN_PROTOCOL_MINOR, MessageKind, PROTOCOL_MINOR, capabilities_for_minor,
     decode_body, encode_body, read_frame, write_message,
 };
 use thiserror::Error;
@@ -130,6 +131,17 @@ impl SessionManager {
         sessions
     }
 
+    fn list_legacy(&self) -> Vec<LegacySessionSummary> {
+        self.list()
+            .into_iter()
+            .map(LegacySessionSummary::from)
+            .collect()
+    }
+
+    fn terminate(&self, session_id: SessionId) -> Result<TerminateSessionResponse, RequestError> {
+        self.get(session_id)?.terminate()
+    }
+
     fn detach_connection(&self, connection_id: u64) {
         let sessions: Vec<_> = self
             .inner
@@ -171,6 +183,32 @@ struct Attachment {
     /// Revision explicitly reported by this client as already applied. This is not an inferred
     /// delivery acknowledgment; delta requests remain authoritative for synchronization.
     last_client_reported_revision: Option<terminal_core::Revision>,
+}
+
+#[derive(Serialize)]
+struct LegacySessionSummary {
+    session_id: SessionId,
+    lifecycle: terminal_core::SessionLifecycle,
+    revision: terminal_core::Revision,
+    size: terminal_core::GridSize,
+    title: String,
+}
+
+impl From<SessionSummary> for LegacySessionSummary {
+    fn from(summary: SessionSummary) -> Self {
+        Self {
+            session_id: summary.session_id,
+            lifecycle: summary.lifecycle,
+            revision: summary.revision,
+            size: summary.size,
+            title: summary.title,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct LegacyListSessionsResponse {
+    sessions: Vec<LegacySessionSummary>,
 }
 
 struct JournalEntry {
@@ -386,7 +424,32 @@ impl Session {
     }
 
     fn summary(&self) -> SessionSummary {
-        self.engine.summary()
+        let mut summary = self.engine.summary();
+        let access = self.access.lock().expect("session access mutex poisoned");
+        summary.control_state = if access.controller.is_some() {
+            SessionControlState::Controlled
+        } else if access.attachments.is_empty() {
+            SessionControlState::Detached
+        } else {
+            SessionControlState::Observed
+        };
+        summary
+    }
+
+    fn terminate(&self) -> Result<TerminateSessionResponse, RequestError> {
+        if self.engine.is_exited() {
+            return Err(RequestError::new(
+                ErrorCode::SessionExited,
+                "session has already exited",
+            ));
+        }
+        self.engine.shutdown().map_err(RequestError::from_engine)?;
+        let summary = self.summary();
+        Ok(TerminateSessionResponse {
+            session_id: summary.session_id,
+            lifecycle: summary.lifecycle,
+            revision: summary.revision,
+        })
     }
 
     fn attach(
@@ -1063,11 +1126,7 @@ fn handle_connection(stream: UnixStream, manager: SessionManager, connection_id:
         protocol_minor: negotiated_minor,
         daemon_version: DAEMON_VERSION.to_owned(),
         minimum_client_minor: MIN_PROTOCOL_MINOR,
-        capabilities: if negotiated_minor >= PROTOCOL_MINOR {
-            hello.capabilities & CAPABILITIES_V2
-        } else {
-            hello.capabilities & CAPABILITIES_V1
-        },
+        capabilities: hello.capabilities & capabilities_for_minor(negotiated_minor),
     };
     if send_message(
         &writer,
@@ -1081,8 +1140,10 @@ fn handle_connection(stream: UnixStream, manager: SessionManager, connection_id:
     }
 
     let event_sink = Arc::new(DaemonEventSink::new());
-    let render_ready_supported = negotiated_minor >= PROTOCOL_MINOR
+    let render_ready_supported = negotiated_minor >= terminal_ipc::PREVIOUS_PROTOCOL_MINOR
         && daemon_hello.capabilities & terminal_ipc::CAP_RENDER_READY_EVENTS_V1 != 0;
+    let session_lifecycle_supported = negotiated_minor >= PROTOCOL_MINOR
+        && daemon_hello.capabilities & terminal_ipc::CAP_SESSION_LIFECYCLE_V1 != 0;
     let event_writer = Arc::clone(&writer);
     let event_sink_for_writer = Arc::clone(&event_sink);
     let event_thread = thread::Builder::new()
@@ -1123,6 +1184,7 @@ fn handle_connection(stream: UnixStream, manager: SessionManager, connection_id:
             connection_id,
             &event_sink,
             render_ready_supported,
+            session_lifecycle_supported,
         );
         match response {
             Ok(response) => {
@@ -1151,6 +1213,7 @@ fn dispatch_request(
     connection_id: u64,
     events: &Arc<DaemonEventSink>,
     render_ready_supported: bool,
+    session_lifecycle_supported: bool,
 ) -> Result<PreparedResponse, RequestError> {
     match kind {
         MessageKind::CreateSessionRequest => {
@@ -1168,12 +1231,32 @@ fn dispatch_request(
         }
         MessageKind::ListSessionsRequest => {
             let _: ListSessionsRequest = decode_request(body)?;
-            prepared_response(
-                MessageKind::ListSessionsResponse,
-                &ListSessionsResponse {
-                    sessions: manager.list(),
-                },
-            )
+            if session_lifecycle_supported {
+                prepared_response(
+                    MessageKind::ListSessionsResponse,
+                    &ListSessionsResponse {
+                        sessions: manager.list(),
+                    },
+                )
+            } else {
+                prepared_response(
+                    MessageKind::ListSessionsResponse,
+                    &LegacyListSessionsResponse {
+                        sessions: manager.list_legacy(),
+                    },
+                )
+            }
+        }
+        MessageKind::TerminateSessionRequest => {
+            if !session_lifecycle_supported {
+                return Err(RequestError::new(
+                    ErrorCode::ProtocolMismatch,
+                    "session lifecycle capability is not negotiated",
+                ));
+            }
+            let request: TerminateSessionRequest = decode_request(body)?;
+            let response = manager.terminate(request.session_id)?;
+            prepared_response(MessageKind::TerminateSessionResponse, &response)
         }
         MessageKind::AttachSessionRequest => {
             let request: AttachSessionRequest = decode_request(body)?;
@@ -1281,6 +1364,7 @@ fn dispatch_request(
         | MessageKind::TitleChangedEvent
         | MessageKind::BellEvent
         | MessageKind::RenderDeltaEvent
+        | MessageKind::TerminateSessionResponse
         | MessageKind::RenderReadyEvent => Err(RequestError::new(
             ErrorCode::BadRequest,
             "message kind is not a client request",
