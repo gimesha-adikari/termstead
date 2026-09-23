@@ -1,10 +1,39 @@
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum AppCommand {
     NewTab,
+    SplitRight,
+    SplitDown,
+    ClosePane,
     CloseTab,
     NextTab,
     PreviousTab,
+    FocusNextPane,
+    FocusPreviousPane,
+    FocusPane(Direction),
+    ResizePane(Direction, ResizeStep),
     Paste,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Direction {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ResizeStep {
+    Small,
+}
+
+impl ResizeStep {
+    #[must_use]
+    pub const fn ratio_delta(self) -> f32 {
+        match self {
+            Self::Small => 0.05,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -27,6 +56,8 @@ pub struct KeySample {
 pub struct CommandAvailability {
     pub has_active_tab: bool,
     pub has_multiple_tabs: bool,
+    pub has_active_pane: bool,
+    pub has_multiple_panes: bool,
 }
 
 pub struct CommandRouter;
@@ -42,6 +73,7 @@ pub enum Availability {
     Always,
     ActiveTab,
     MultipleTabs,
+    MultiplePanes,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -69,7 +101,7 @@ impl CommandRouter {
     pub fn release_is_consumed(key: &str) -> bool {
         matches!(
             key.to_ascii_lowercase().as_str(),
-            "t" | "w" | "pagedown" | "pageup" | "v"
+            "t" | "e" | "o" | "w" | "pagedown" | "pageup" | "]" | "[" | "v"
         )
     }
 
@@ -90,12 +122,20 @@ impl CommandRouter {
         };
         let command = if exact(true, true, false, false, false) && key == "t" {
             Some(AppCommand::NewTab)
+        } else if exact(true, true, false, false, false) && key == "e" {
+            Some(AppCommand::SplitRight)
+        } else if exact(true, true, false, false, false) && key == "o" {
+            Some(AppCommand::SplitDown)
         } else if exact(true, true, false, false, false) && key == "w" {
-            Some(AppCommand::CloseTab)
+            Some(AppCommand::ClosePane)
         } else if exact(true, false, false, false, false) && key == "pagedown" {
             Some(AppCommand::NextTab)
         } else if exact(true, false, false, false, false) && key == "pageup" {
             Some(AppCommand::PreviousTab)
+        } else if exact(true, true, false, false, false) && key == "]" {
+            Some(AppCommand::FocusNextPane)
+        } else if exact(true, true, false, false, false) && key == "[" {
+            Some(AppCommand::FocusPreviousPane)
         } else if exact(true, true, false, false, false) && key == "v" {
             Some(AppCommand::Paste)
         } else {
@@ -106,6 +146,7 @@ impl CommandRouter {
             Availability::Always => true,
             Availability::ActiveTab => availability.has_active_tab,
             Availability::MultipleTabs => availability.has_multiple_tabs,
+            Availability::MultiplePanes => availability.has_multiple_panes,
         };
         available.then_some(command)
     }
@@ -120,9 +161,27 @@ pub fn command_metadata(command: AppCommand) -> CommandMetadata {
             availability: Availability::Always,
             repeat: RepeatPolicy::Never,
         },
+        AppCommand::SplitRight => CommandMetadata {
+            label: "Split Right",
+            shortcut: "Ctrl+Shift+E",
+            availability: Availability::ActiveTab,
+            repeat: RepeatPolicy::Never,
+        },
+        AppCommand::SplitDown => CommandMetadata {
+            label: "Split Down",
+            shortcut: "Ctrl+Shift+O",
+            availability: Availability::ActiveTab,
+            repeat: RepeatPolicy::Never,
+        },
+        AppCommand::ClosePane => CommandMetadata {
+            label: "Close Pane",
+            shortcut: "Ctrl+Shift+W",
+            availability: Availability::ActiveTab,
+            repeat: RepeatPolicy::Never,
+        },
         AppCommand::CloseTab => CommandMetadata {
             label: "Close Tab",
-            shortcut: "Ctrl+Shift+W",
+            shortcut: "tab button / targeted action",
             availability: Availability::ActiveTab,
             repeat: RepeatPolicy::Never,
         },
@@ -137,6 +196,30 @@ pub fn command_metadata(command: AppCommand) -> CommandMetadata {
             shortcut: "Ctrl+PageUp",
             availability: Availability::MultipleTabs,
             repeat: RepeatPolicy::Allowed,
+        },
+        AppCommand::FocusNextPane => CommandMetadata {
+            label: "Focus Next Pane",
+            shortcut: "Ctrl+Shift+]",
+            availability: Availability::MultiplePanes,
+            repeat: RepeatPolicy::Allowed,
+        },
+        AppCommand::FocusPreviousPane => CommandMetadata {
+            label: "Focus Previous Pane",
+            shortcut: "Ctrl+Shift+[",
+            availability: Availability::MultiplePanes,
+            repeat: RepeatPolicy::Allowed,
+        },
+        AppCommand::FocusPane(_) => CommandMetadata {
+            label: "Focus Pane",
+            shortcut: "command-only",
+            availability: Availability::ActiveTab,
+            repeat: RepeatPolicy::Never,
+        },
+        AppCommand::ResizePane(_, _) => CommandMetadata {
+            label: "Resize Pane",
+            shortcut: "command-only",
+            availability: Availability::ActiveTab,
+            repeat: RepeatPolicy::Never,
         },
         AppCommand::Paste => CommandMetadata {
             label: "Paste",
@@ -164,6 +247,8 @@ mod tests {
         let available = CommandAvailability {
             has_active_tab: true,
             has_multiple_tabs: true,
+            has_active_pane: true,
+            has_multiple_panes: true,
         };
         let modifiers = ModifierSet {
             control: true,
@@ -176,7 +261,7 @@ mod tests {
         );
         assert_eq!(
             CommandRouter::command_for_key(&sample("w", modifiers), available),
-            Some(AppCommand::CloseTab)
+            Some(AppCommand::ClosePane)
         );
         assert_eq!(
             CommandRouter::command_for_key(&sample("v", modifiers), available),
@@ -189,6 +274,8 @@ mod tests {
         let available = CommandAvailability {
             has_active_tab: true,
             has_multiple_tabs: true,
+            has_active_pane: true,
+            has_multiple_panes: true,
         };
         assert_eq!(
             CommandRouter::command_for_key(
@@ -225,6 +312,8 @@ mod tests {
         let available = CommandAvailability {
             has_active_tab: true,
             has_multiple_tabs: false,
+            has_active_pane: true,
+            has_multiple_panes: false,
         };
         let mut sample = sample(
             "PageDown",
@@ -238,6 +327,8 @@ mod tests {
         let available = CommandAvailability {
             has_active_tab: true,
             has_multiple_tabs: true,
+            has_active_pane: true,
+            has_multiple_panes: true,
         };
         assert_eq!(
             CommandRouter::command_for_key(&sample, available),
@@ -254,7 +345,7 @@ mod tests {
     #[test]
     fn metadata_is_the_shortcut_availability_and_repeat_source_of_truth() {
         let metadata = command_metadata(AppCommand::CloseTab);
-        assert_eq!(metadata.shortcut, "Ctrl+Shift+W");
+        assert_eq!(metadata.shortcut, "tab button / targeted action");
         assert_eq!(metadata.availability, Availability::ActiveTab);
         assert_eq!(metadata.repeat, RepeatPolicy::Never);
 
@@ -262,5 +353,32 @@ mod tests {
         assert_eq!(metadata.shortcut, "Ctrl+PageDown");
         assert_eq!(metadata.availability, Availability::MultipleTabs);
         assert_eq!(metadata.repeat, RepeatPolicy::Allowed);
+    }
+
+    #[test]
+    fn split_and_pane_focus_shortcuts_are_typed_commands() {
+        let available = CommandAvailability {
+            has_active_tab: true,
+            has_multiple_tabs: false,
+            has_active_pane: true,
+            has_multiple_panes: true,
+        };
+        let modifiers = ModifierSet {
+            control: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            CommandRouter::command_for_key(&sample("e", modifiers), available),
+            Some(AppCommand::SplitRight)
+        );
+        assert_eq!(
+            CommandRouter::command_for_key(&sample("]", modifiers), available),
+            Some(AppCommand::FocusNextPane)
+        );
+        assert_eq!(
+            command_metadata(AppCommand::ClosePane).shortcut,
+            "Ctrl+Shift+W"
+        );
     }
 }
