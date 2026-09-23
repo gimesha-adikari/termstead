@@ -64,7 +64,9 @@ legacy polling compatibility path.
 `OpenSessionSwitcher` sends one bounded `ListSessions` command through the
 existing `SessionHub`. At most one list request is in flight. Repeated opens
 while it is outstanding coalesce to one refresh intent. The response is
-tagged with a discovery generation before reaching the shell.
+tagged with a discovery generation before reaching the shell; a response from
+an earlier closed or reopened switcher generation is discarded and cannot
+replace the current rows.
 
 `AttachSession(session_id)` reserves a fresh PaneId and follows the existing
 attach → acquire-control → snapshot transaction. Binding identity continues to
@@ -155,7 +157,7 @@ The daemon lifecycle integration test
 passed. It uses one current-protocol connection, observes detached/control
 metadata for two sessions, terminates the selected session, and verifies that
 the other session remains alive and unchanged. The terminal-app library had
-47 passing tests; terminal-ipc 22; terminal-daemon library 10; phase1c 8;
+48 passing tests; terminal-ipc 22; terminal-daemon library 10; phase1c 8;
 terminal-engine 11; terminal-input 13; terminal-render 21; and the complete
 workspace had 163 passing tests, 0 failures, and 0 ignored tests in both
 normal and serialized runs. The exact production Wayland clipboard reader
