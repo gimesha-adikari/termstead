@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use gpui::{
-    AppContext, Context, Entity, IntoElement, KeyDownEvent, KeyUpEvent, Render, SharedString,
-    Window, div, prelude::*, px, rgb,
+    AnyElement, AppContext, Context, Entity, IntoElement, KeyDownEvent, KeyUpEvent, Render,
+    SharedString, Window, div, prelude::*, px, relative, rgb,
 };
 use terminal_core::{FullSnapshot, SessionId};
 
@@ -13,13 +13,29 @@ use super::{
     AppArgs, BenchmarkConfig, TabAcceptanceAction, TabAcceptanceMetrics, TermsteadView,
     WorkerCommand, WorkerHandle, WorkerUpdate,
 };
-use crate::commands::{AppCommand, CommandAvailability, CommandRouter, KeySample, ModifierSet};
-use model::{PaneId, TabId, TabState, WorkspaceState};
+use crate::commands::{
+    AppCommand, CommandAvailability, CommandRouter, Direction, KeySample, ModifierSet, ResizeStep,
+};
+use model::{
+    PaneId, PaneNode, PaneRect, PaneRemoval, SplitAxis, SplitId, TabId, TabState, WorkspaceState,
+    directional_pane, layout_panes,
+};
 
-struct TabRuntime {
-    pane_id: PaneId,
+struct PaneRuntime {
     session_id: SessionId,
     terminal: Entity<TermsteadView>,
+}
+
+struct TabRuntime {
+    panes: HashMap<PaneId, PaneRuntime>,
+}
+
+struct PendingSplit {
+    tab_id: TabId,
+    source_pane: PaneId,
+    split_id: SplitId,
+    axis: SplitAxis,
+    activate: bool,
 }
 
 pub struct WindowShell {
@@ -27,6 +43,8 @@ pub struct WindowShell {
     workspace: WorkspaceState,
     runtimes: HashMap<TabId, TabRuntime>,
     pending_tabs: HashMap<PaneId, bool>,
+    pending_splits: HashMap<PaneId, PendingSplit>,
+    pane_bounds: HashMap<PaneId, PaneRect>,
     args: AppArgs,
     benchmark: BenchmarkConfig,
     started: Instant,
@@ -54,6 +72,7 @@ impl WindowShell {
                 worker.clone(),
                 pane_id,
                 true,
+                true,
                 args,
                 benchmark.clone(),
                 started,
@@ -72,12 +91,18 @@ impl WindowShell {
             runtimes: HashMap::from([(
                 tab_id,
                 TabRuntime {
-                    pane_id,
-                    session_id,
-                    terminal,
+                    panes: HashMap::from([(
+                        pane_id,
+                        PaneRuntime {
+                            session_id,
+                            terminal,
+                        },
+                    )]),
                 },
             )]),
             pending_tabs: HashMap::new(),
+            pending_splits: HashMap::new(),
+            pane_bounds: HashMap::new(),
             args: args.clone(),
             benchmark,
             started,
@@ -92,24 +117,33 @@ impl WindowShell {
         for update in updates {
             match update {
                 WorkerUpdate::BindingReady { pane_id, snapshot } => {
-                    self.install_tab(pane_id, snapshot, window, cx);
+                    if self.pending_tabs.contains_key(&pane_id) {
+                        self.install_tab(pane_id, snapshot, window, cx);
+                    } else if self.pending_splits.contains_key(&pane_id) {
+                        self.install_split(pane_id, snapshot, window, cx);
+                    } else {
+                        // A request was cancelled before its authoritative attach
+                        // response arrived. Do not leave an unowned attachment alive.
+                        self.worker.send(pane_id, WorkerCommand::CloseBinding);
+                    }
                     shell_changed = true;
                 }
                 WorkerUpdate::Title { pane_id, title } => {
-                    if let Some(tab_id) = self.workspace.tab_ids().into_iter().find(|tab_id| {
-                        self.workspace
-                            .tab_by_id(*tab_id)
-                            .is_some_and(|tab| tab.pane_id() == pane_id)
-                    }) && let Some(tab) = self.workspace.tab_by_id_mut(tab_id)
+                    if let Some(tab_id) = self.workspace.tab_id_for_pane(pane_id)
+                        && let Some(tab) = self.workspace.tab_by_id_mut(tab_id)
                     {
-                        tab.set_title(tab_title(&title, tab.session_id()));
+                        let session_id = tab
+                            .session_for_pane(pane_id)
+                            .expect("title belongs to a bound pane");
+                        tab.set_pane_title(pane_id, tab_title(&title, session_id));
                         shell_changed = true;
                     }
                 }
                 WorkerUpdate::BindingFailed { pane_id, error } => {
                     self.pending_tabs.remove(&pane_id);
+                    self.pending_splits.remove(&pane_id);
                     self.status = Some(error.clone());
-                    eprintln!("termstead: terminal tab creation failed: {error}");
+                    eprintln!("termstead: terminal binding failed: {error}");
                     shell_changed = true;
                 }
                 update @ (WorkerUpdate::Snapshot { .. }
@@ -117,7 +151,9 @@ impl WindowShell {
                 | WorkerUpdate::Error { .. }
                 | WorkerUpdate::Disconnected { .. }) => {
                     if let Some(pane_id) = update_pane_id(&update) {
-                        if self.active_pane_id() == Some(pane_id)
+                        let active_tab = self.workspace.active_tab_id();
+                        let pane_tab = self.workspace.tab_id_for_pane(pane_id);
+                        if active_tab == pane_tab
                             && let Some(runtime) = self.runtime_for_pane(pane_id)
                         {
                             runtime
@@ -147,13 +183,8 @@ impl WindowShell {
             return;
         };
         let activate = activate || self.workspace.active_tab_id().is_none();
-        if activate
-            && let Some(active_id) = self.workspace.active_tab_id()
-            && let Some(runtime) = self.runtimes.get_mut(&active_id)
-        {
-            runtime
-                .terminal
-                .update(cx, |view, cx| view.deactivate(window, cx));
+        if activate {
+            self.blur_and_hide_active_tab(window, cx);
         }
 
         let session_id = snapshot.session_id;
@@ -163,6 +194,7 @@ impl WindowShell {
                 snapshot,
                 self.worker.clone(),
                 pane_id,
+                activate,
                 activate,
                 &self.args,
                 self.benchmark.clone(),
@@ -178,9 +210,13 @@ impl WindowShell {
         self.runtimes.insert(
             tab_id,
             TabRuntime {
-                pane_id,
-                session_id,
-                terminal,
+                panes: HashMap::from([(
+                    pane_id,
+                    PaneRuntime {
+                        session_id,
+                        terminal,
+                    },
+                )]),
             },
         );
         if activate {
@@ -188,6 +224,82 @@ impl WindowShell {
         }
         self.worker
             .send(pane_id, WorkerCommand::SetVisible(activate));
+        self.status = None;
+    }
+
+    fn install_split(
+        &mut self,
+        pane_id: PaneId,
+        snapshot: FullSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self.pending_splits.remove(&pane_id) else {
+            self.worker.send(pane_id, WorkerCommand::CloseBinding);
+            return;
+        };
+        if self.workspace.tab_by_id(pending.tab_id).is_none()
+            || self.workspace.pane_by_id(pending.source_pane).is_none()
+        {
+            self.worker.send(pane_id, WorkerCommand::CloseBinding);
+            return;
+        }
+        let tab_is_active = self.workspace.active_tab_id() == Some(pending.tab_id);
+        let activate = pending.activate
+            && tab_is_active
+            && self.workspace.active_pane_id() == Some(pending.source_pane);
+        if activate {
+            if let Some(runtime) = self.runtime_for_pane(pending.source_pane) {
+                runtime.terminal.update(cx, |view, _| view.blur_terminal());
+            }
+        }
+        let session_id = snapshot.session_id;
+        let title = tab_title(&snapshot.title, session_id);
+        let terminal = cx.new(|cx| {
+            TermsteadView::new(
+                snapshot,
+                self.worker.clone(),
+                pane_id,
+                tab_is_active,
+                false,
+                &self.args,
+                self.benchmark.clone(),
+                self.started,
+                window,
+                cx,
+            )
+            .expect("validated newly-created split snapshot")
+        });
+        if !self.workspace.split_pane(
+            pending.tab_id,
+            pending.source_pane,
+            pane_id,
+            session_id,
+            title,
+            pending.split_id,
+            pending.axis,
+            0.5,
+            activate,
+        ) {
+            self.worker.send(pane_id, WorkerCommand::CloseBinding);
+            return;
+        }
+        self.runtimes
+            .get_mut(&pending.tab_id)
+            .expect("split target tab has a runtime")
+            .panes
+            .insert(
+                pane_id,
+                PaneRuntime {
+                    session_id,
+                    terminal,
+                },
+            );
+        self.worker
+            .send(pane_id, WorkerCommand::SetVisible(tab_is_active));
+        if activate {
+            self.focus_pane(pane_id, window, cx);
+        }
         self.status = None;
     }
 
@@ -203,56 +315,194 @@ impl WindowShell {
         }
     }
 
+    fn request_split(&mut self, axis: SplitAxis) {
+        let Some(tab) = self.workspace.active_tab() else {
+            return;
+        };
+        let source_pane = tab.pane_id();
+        if self
+            .pending_splits
+            .values()
+            .any(|pending| pending.source_pane == source_pane)
+        {
+            return;
+        }
+        let Some(tab_id) = self.workspace.active_tab_id() else {
+            return;
+        };
+        let pane_id = PaneId::new();
+        self.pending_splits.insert(
+            pane_id,
+            PendingSplit {
+                tab_id,
+                source_pane,
+                split_id: SplitId::new(),
+                axis,
+                activate: true,
+            },
+        );
+        if !self.worker.send(pane_id, WorkerCommand::CreateSession) {
+            self.pending_splits.remove(&pane_id);
+            self.status = Some("unable to request split terminal".to_owned());
+        }
+    }
+
     fn activate_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
         if self.workspace.active_tab_id() == Some(tab_id) {
+            return;
+        }
+        if self.workspace.tab_by_id(tab_id).is_none() {
             return;
         }
         for activate in self.pending_tabs.values_mut() {
             *activate = false;
         }
-        if let Some(old_id) = self.workspace.active_tab_id()
-            && let Some(runtime) = self.runtimes.get_mut(&old_id)
-        {
-            runtime
-                .terminal
-                .update(cx, |view, cx| view.deactivate(window, cx));
-        }
+        self.blur_and_hide_active_tab(window, cx);
         if !self.workspace.activate(tab_id) {
             return;
         }
+        self.show_tab_and_focus_active(tab_id, window, cx);
+        cx.notify();
+    }
+
+    fn blur_and_hide_active_tab(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab_id) = self.workspace.active_tab_id() else {
+            return;
+        };
         if let Some(runtime) = self.runtimes.get_mut(&tab_id) {
+            for pane in runtime.panes.values_mut() {
+                pane.terminal.update(cx, |view, _| view.blur_terminal());
+                pane.terminal.update(cx, |view, _| view.hide());
+            }
+        }
+    }
+
+    fn show_tab_and_focus_active(
+        &mut self,
+        tab_id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active_pane = self.workspace.tab_by_id(tab_id).map(TabState::pane_id);
+        if let Some(runtime) = self.runtimes.get_mut(&tab_id) {
+            for (pane_id, pane) in &mut runtime.panes {
+                pane.terminal.update(cx, |view, _| view.show());
+                if Some(*pane_id) == active_pane {
+                    pane.terminal
+                        .update(cx, |view, _| view.focus_terminal(window));
+                }
+            }
+        }
+    }
+
+    fn focus_pane(&mut self, pane_id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab_id) = self.workspace.tab_id_for_pane(pane_id) else {
+            return;
+        };
+        if self.workspace.active_tab_id() != Some(tab_id) {
+            self.activate_tab(tab_id, window, cx);
+        }
+        let old_pane = self.workspace.active_pane_id();
+        if old_pane == Some(pane_id) {
+            if let Some(runtime) = self.runtime_for_pane(pane_id) {
+                runtime
+                    .terminal
+                    .update(cx, |view, _| view.focus_terminal(window));
+            }
+            return;
+        }
+        if let Some(old_pane) = old_pane
+            && let Some(runtime) = self.runtime_for_pane(old_pane)
+        {
+            runtime.terminal.update(cx, |view, _| view.blur_terminal());
+        }
+        if !self.workspace.activate_pane(pane_id) {
+            return;
+        }
+        if let Some(runtime) = self.runtime_for_pane(pane_id) {
             runtime
                 .terminal
-                .update(cx, |view, cx| view.activate(window, cx));
+                .update(cx, |view, _| view.focus_terminal(window));
         }
         cx.notify();
     }
 
     fn close_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.workspace.tab_by_id(tab_id).cloned() else {
+        let Some(_tab) = self.workspace.tab_by_id(tab_id).cloned() else {
             return;
         };
         let was_active = self.workspace.active_tab_id() == Some(tab_id);
-        if was_active {
-            for activate in self.pending_tabs.values_mut() {
-                *activate = false;
+        for pending_pane in self
+            .pending_splits
+            .iter()
+            .filter_map(|(pane_id, pending)| (pending.tab_id == tab_id).then_some(*pane_id))
+            .collect::<Vec<_>>()
+        {
+            self.pending_splits.remove(&pending_pane);
+            self.worker.send(pending_pane, WorkerCommand::CloseBinding);
+        }
+        if let Some(runtime) = self.runtimes.remove(&tab_id) {
+            for (pane_id, pane) in runtime.panes {
+                pane.terminal.update(cx, |view, _| {
+                    view.blur_terminal();
+                    view.hide();
+                });
+                self.worker.send(pane_id, WorkerCommand::CloseBinding);
             }
         }
-        if was_active && let Some(runtime) = self.runtimes.get_mut(&tab_id) {
-            runtime
-                .terminal
-                .update(cx, |view, cx| view.deactivate(window, cx));
-        }
-        self.worker.send(tab.pane_id(), WorkerCommand::CloseBinding);
-        self.runtimes.remove(&tab_id);
         self.workspace.remove_tab(tab_id);
-        if was_active
-            && let Some(new_active) = self.workspace.active_tab_id()
-            && let Some(runtime) = self.runtimes.get_mut(&new_active)
+        if was_active {
+            if let Some(new_active) = self.workspace.active_tab_id() {
+                self.show_tab_and_focus_active(new_active, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn close_pane(&mut self, pane_id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab_id) = self.workspace.tab_id_for_pane(pane_id) else {
+            return;
+        };
+        let pane_count = self
+            .workspace
+            .tab_by_id(tab_id)
+            .map_or(0, |tab| tab.pane_ids().len());
+        if pane_count <= 1 {
+            self.close_tab(tab_id, window, cx);
+            return;
+        }
+        let was_active = self.workspace.active_pane_id() == Some(pane_id);
+        if let Some(runtime) = self.runtime_for_pane(pane_id) {
+            runtime.terminal.update(cx, |view, _| {
+                view.blur_terminal();
+                view.hide();
+            });
+        }
+        for pending_pane in self
+            .pending_splits
+            .iter()
+            .filter_map(|(pending_pane, pending)| {
+                (pending.tab_id == tab_id && pending.source_pane == pane_id)
+                    .then_some(*pending_pane)
+            })
+            .collect::<Vec<_>>()
         {
-            runtime
-                .terminal
-                .update(cx, |view, cx| view.activate(window, cx));
+            self.pending_splits.remove(&pending_pane);
+            self.worker.send(pending_pane, WorkerCommand::CloseBinding);
+        }
+        self.worker.send(pane_id, WorkerCommand::CloseBinding);
+        let removal = self.workspace.remove_pane(pane_id);
+        if let Some(PaneRemoval::Pane { survivor, .. }) = removal {
+            if let Some(runtime) = self.runtimes.get_mut(&tab_id) {
+                runtime.panes.remove(&pane_id);
+            }
+            if was_active && self.workspace.active_tab_id() == Some(tab_id) {
+                self.focus_pane(survivor, window, cx);
+            }
+        } else if removal.is_some() {
+            if let Some(runtime) = self.runtimes.get_mut(&tab_id) {
+                runtime.panes.remove(&pane_id);
+            }
         }
         cx.notify();
     }
@@ -266,6 +516,13 @@ impl WindowShell {
     ) {
         match command {
             AppCommand::NewTab => self.request_new_tab(),
+            AppCommand::SplitRight => self.request_split(SplitAxis::Horizontal),
+            AppCommand::SplitDown => self.request_split(SplitAxis::Vertical),
+            AppCommand::ClosePane => {
+                if let Some(pane_id) = self.active_pane_id() {
+                    self.close_pane(pane_id, window, cx);
+                }
+            }
             AppCommand::CloseTab => {
                 if let Some(tab_id) = targeted_tab.or(self.workspace.active_tab_id()) {
                     self.close_tab(tab_id, window, cx);
@@ -281,15 +538,78 @@ impl WindowShell {
                     self.activate_tab(tab_id, window, cx);
                 }
             }
+            AppCommand::FocusNextPane => self.focus_relative(1, window, cx),
+            AppCommand::FocusPreviousPane => self.focus_relative(-1, window, cx),
+            AppCommand::FocusPane(direction) => self.focus_directional(direction, window, cx),
+            AppCommand::ResizePane(direction, step) => self.resize_active(direction, step),
             AppCommand::Paste => {
-                if let Some(tab_id) = self.workspace.active_tab_id()
-                    && let Some(runtime) = self.runtimes.get_mut(&tab_id)
+                if let Some(pane_id) = self.active_pane_id()
+                    && let Some(runtime) = self.runtime_for_pane(pane_id)
                 {
                     runtime
                         .terminal
                         .update(cx, |view, cx| view.paste_clipboard(window, cx));
                 }
             }
+        }
+    }
+
+    pub(crate) fn paste_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dispatch_command(AppCommand::Paste, None, window, cx);
+    }
+
+    fn focus_relative(&mut self, direction: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.workspace.active_tab() else {
+            return;
+        };
+        let panes = tab.pane_ids();
+        if panes.len() < 2 {
+            return;
+        }
+        let index = panes
+            .iter()
+            .position(|pane| *pane == tab.pane_id())
+            .unwrap_or(0) as isize;
+        let next = (index + direction).rem_euclid(panes.len() as isize) as usize;
+        self.focus_pane(panes[next], window, cx);
+    }
+
+    fn focus_directional(
+        &mut self,
+        direction: Direction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(active) = self.active_pane_id() else {
+            return;
+        };
+        let leaves = self
+            .workspace
+            .active_tab()
+            .map(|tab| {
+                tab.pane_ids()
+                    .into_iter()
+                    .filter_map(|pane| {
+                        self.pane_bounds
+                            .get(&pane)
+                            .copied()
+                            .map(|rect| (pane, rect))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if let Some(next) = directional_pane(&leaves, active, direction) {
+            self.focus_pane(next, window, cx);
+        }
+    }
+
+    fn resize_active(&mut self, direction: Direction, step: ResizeStep) {
+        if let Some(pane_id) = self.active_pane_id()
+            && self
+                .workspace
+                .resize_pane(pane_id, direction, step.ratio_delta())
+        {
+            self.pane_bounds.clear();
         }
     }
 
@@ -302,6 +622,29 @@ impl WindowShell {
         match action {
             TabAcceptanceAction::NewTab => {
                 self.dispatch_command(AppCommand::NewTab, None, window, cx);
+            }
+            TabAcceptanceAction::SplitRight => {
+                self.dispatch_command(AppCommand::SplitRight, None, window, cx);
+            }
+            TabAcceptanceAction::SplitDown => {
+                self.dispatch_command(AppCommand::SplitDown, None, window, cx);
+            }
+            TabAcceptanceAction::PaneNext => {
+                self.dispatch_command(AppCommand::FocusNextPane, None, window, cx);
+            }
+            TabAcceptanceAction::PanePrevious => {
+                self.dispatch_command(AppCommand::FocusPreviousPane, None, window, cx);
+            }
+            TabAcceptanceAction::PaneDirection(direction) => {
+                self.dispatch_command(AppCommand::FocusPane(*direction), None, window, cx);
+            }
+            TabAcceptanceAction::Resize(direction) => {
+                self.dispatch_command(
+                    AppCommand::ResizePane(*direction, ResizeStep::Small),
+                    None,
+                    window,
+                    cx,
+                );
             }
             TabAcceptanceAction::NextTab => {
                 self.dispatch_command(AppCommand::NextTab, None, window, cx);
@@ -322,18 +665,21 @@ impl WindowShell {
                 }
                 self.dispatch_command(AppCommand::Paste, None, window, cx);
             }
-            TabAcceptanceAction::CloseActive => {
-                self.dispatch_command(AppCommand::CloseTab, None, window, cx);
+            TabAcceptanceAction::ClosePane => {
+                self.dispatch_command(AppCommand::ClosePane, None, window, cx);
             }
             TabAcceptanceAction::CloseIndex(index) => {
                 let tab_id = self.workspace.tab_ids().get(*index).copied();
                 self.dispatch_command(AppCommand::CloseTab, tab_id, window, cx);
             }
             TabAcceptanceAction::Send { index, text } => {
-                if let Some(tab) = self.workspace.tabs.get(*index) {
-                    let _ = self
-                        .worker
-                        .send(tab.pane_id(), WorkerCommand::Text(text.clone()));
+                if let Some(pane_id) = self.workspace.tabs.get(*index).map(TabState::pane_id) {
+                    let _ = self.worker.send(pane_id, WorkerCommand::Text(text.clone()));
+                }
+            }
+            TabAcceptanceAction::SendPane { index, text } => {
+                if let Some(pane_id) = self.active_tab_pane_at(*index) {
+                    let _ = self.worker.send(pane_id, WorkerCommand::Text(text.clone()));
                 }
             }
             TabAcceptanceAction::Wait(_)
@@ -343,52 +689,62 @@ impl WindowShell {
         eprintln!("TERMSTEAD_TAB_ACTION action={action:?}");
     }
 
+    fn active_tab_pane_at(&self, index: usize) -> Option<PaneId> {
+        self.workspace.active_tab()?.pane_ids().get(index).copied()
+    }
+
     pub(crate) fn acceptance_dump(&self, label: &str, cx: &mut Context<Self>) {
         eprintln!(
-            "TERMSTEAD_TAB_STATE label={label} tabs={} active_tab={:?} pending_tabs={} runtimes={}",
+            "TERMSTEAD_TAB_STATE label={label} tabs={} active_tab={:?} pending_tabs={} pending_splits={} runtimes={}",
             self.workspace.tabs.len(),
             self.workspace.active_tab_id(),
             self.pending_tabs.len(),
+            self.pending_splits.len(),
             self.runtimes.len(),
         );
         for (index, tab) in self.workspace.tabs.iter().enumerate() {
-            let Some(runtime) = self.runtimes.get(&tab.id()) else {
-                eprintln!(
-                    "TERMSTEAD_TAB index={index} tab_id={:?} pane_id={:?} session={} runtime=missing",
-                    tab.id(),
-                    tab.pane_id(),
-                    tab.session_id(),
-                );
-                continue;
-            };
-            let view_state = runtime
-                .terminal
-                .read_with(cx, |view, _| view.acceptance_state());
-            let (visible, revision, size) = view_state;
-            let metrics: TabAcceptanceMetrics =
-                self.benchmark.counters.pane_snapshot(runtime.pane_id);
             eprintln!(
-                "TERMSTEAD_TAB index={index} tab_id={:?} pane_id={:?} session={} title={:?} visible={} revision={} columns={} rows={} paints={} row_rebuilds={} model_updates={} cursor_invalidations={} snapshot_requests={} delta_requests={} delta_responses={} snapshot_applications={} delta_applications={} ui_notifications={} ui_wakes={}",
+                "TERMSTEAD_TAB index={index} tab_id={:?} active_pane={:?} panes={} title={:?}",
                 tab.id(),
-                runtime.pane_id,
-                runtime.session_id,
+                tab.pane_id(),
+                tab.pane_ids().len(),
                 tab.title(),
-                visible,
-                revision.0,
-                size.columns,
-                size.rows,
-                metrics.terminal_canvas_paints,
-                metrics.row_cache_rebuilds,
-                metrics.model_updates,
-                metrics.cursor_only_invalidations,
-                metrics.snapshot_requests,
-                metrics.ipc_delta_requests,
-                metrics.ipc_delta_responses,
-                metrics.snapshot_applications,
-                metrics.delta_applications,
-                metrics.ipc_ui_notifications,
-                metrics.ui_pump_wakes,
             );
+            for (pane_index, pane_id) in tab.pane_ids().into_iter().enumerate() {
+                let Some(runtime) = self
+                    .runtimes
+                    .get(&tab.id())
+                    .and_then(|tab| tab.panes.get(&pane_id))
+                else {
+                    eprintln!(
+                        "TERMSTEAD_PANE index={pane_index} pane_id={pane_id:?} runtime=missing"
+                    );
+                    continue;
+                };
+                let (visible, revision, size) = runtime
+                    .terminal
+                    .read_with(cx, |view, _| view.acceptance_state());
+                let metrics: TabAcceptanceMetrics = self.benchmark.counters.pane_snapshot(pane_id);
+                eprintln!(
+                    "TERMSTEAD_PANE index={pane_index} pane_id={pane_id:?} session={} visible={} revision={} columns={} rows={} paints={} row_rebuilds={} model_updates={} cursor_invalidations={} snapshot_requests={} delta_requests={} delta_responses={} snapshot_applications={} delta_applications={} ui_notifications={} ui_wakes={}",
+                    runtime.session_id,
+                    visible,
+                    revision.0,
+                    size.columns,
+                    size.rows,
+                    metrics.terminal_canvas_paints,
+                    metrics.row_cache_rebuilds,
+                    metrics.model_updates,
+                    metrics.cursor_only_invalidations,
+                    metrics.snapshot_requests,
+                    metrics.ipc_delta_requests,
+                    metrics.ipc_delta_responses,
+                    metrics.snapshot_applications,
+                    metrics.delta_applications,
+                    metrics.ipc_ui_notifications,
+                    metrics.ui_pump_wakes,
+                );
+            }
         }
     }
 
@@ -422,31 +778,31 @@ impl WindowShell {
         CommandAvailability {
             has_active_tab: self.workspace.active_tab_id().is_some(),
             has_multiple_tabs: self.workspace.tab_ids().len() > 1,
+            has_active_pane: self.active_pane_id().is_some(),
+            has_multiple_panes: self
+                .workspace
+                .active_tab()
+                .is_some_and(|tab| tab.pane_ids().len() > 1),
         }
     }
 
     fn active_pane_id(&self) -> Option<PaneId> {
-        self.workspace.active_tab().map(TabState::pane_id)
+        self.workspace.active_pane_id()
     }
 
-    fn runtime_for_pane(&mut self, pane_id: PaneId) -> Option<&mut TabRuntime> {
+    fn runtime_for_pane(&mut self, pane_id: PaneId) -> Option<&mut PaneRuntime> {
         self.runtimes
             .values_mut()
-            .find(|runtime| runtime.pane_id == pane_id)
+            .find_map(|runtime| runtime.panes.get_mut(&pane_id))
     }
 
     pub(super) fn active_terminal_entity(&self) -> Option<Entity<TermsteadView>> {
-        let tab_id = self.workspace.active_tab_id()?;
-        self.runtimes.get(&tab_id).map(|runtime| {
-            debug_assert_eq!(
-                runtime.session_id,
-                self.workspace
-                    .tab_by_id(tab_id)
-                    .expect("runtime has a model tab")
-                    .session_id()
-            );
-            runtime.terminal.clone()
-        })
+        let pane_id = self.active_pane_id()?;
+        self.workspace
+            .active_tab_id()
+            .and_then(|tab_id| self.runtimes.get(&tab_id))
+            .and_then(|runtime| runtime.panes.get(&pane_id))
+            .map(|runtime| runtime.terminal.clone())
     }
 
     fn render_tab_bar(&self, shell: Entity<Self>) -> impl IntoElement {
@@ -509,20 +865,124 @@ impl WindowShell {
                 .into_any_element(),
         )
     }
+
+    fn update_layout(&mut self, window: &Window, cx: &Context<Self>) {
+        let Some(tab) = self.workspace.active_tab() else {
+            self.pane_bounds.clear();
+            return;
+        };
+        let (cell_width, cell_height) = self
+            .runtimes
+            .get(&tab.id())
+            .and_then(|runtime| runtime.panes.values().next())
+            .and_then(|pane| pane.terminal.read_with(cx, |view, _| view.cell_metrics()))
+            .unwrap_or((8.0, 16.0));
+        let viewport = window.viewport_size();
+        let bounds = PaneRect::new(
+            0.0,
+            30.0,
+            f32::from(viewport.width),
+            (f32::from(viewport.height) - 30.0).max(1.0),
+        );
+        self.pane_bounds = layout_panes(
+            tab.root(),
+            bounds,
+            cell_width * 20.0,
+            cell_height * 4.0,
+            1.0,
+        )
+        .into_iter()
+        .collect();
+    }
+
+    fn render_node(&self, node: &PaneNode, tab_id: TabId, shell: Entity<Self>) -> AnyElement {
+        match node {
+            PaneNode::Leaf(pane_id) => {
+                let Some(runtime) = self
+                    .runtimes
+                    .get(&tab_id)
+                    .and_then(|runtime| runtime.panes.get(pane_id))
+                else {
+                    return div().size_full().into_any_element();
+                };
+                let active = self
+                    .workspace
+                    .tab_by_id(tab_id)
+                    .is_some_and(|tab| tab.pane_id() == *pane_id);
+                let pane_shell = shell.clone();
+                let pane = *pane_id;
+                let mut wrapper = div()
+                    .id(SharedString::from(format!("pane-{}", pane.short())))
+                    .size_full()
+                    .on_click(move |_, window, cx| {
+                        pane_shell.update(cx, |shell, cx| shell.focus_pane(pane, window, cx));
+                    });
+                wrapper = if active {
+                    wrapper.border_1().border_color(rgb(0x60a5fa))
+                } else {
+                    wrapper.border_1().border_color(rgb(0x1f2937))
+                };
+                wrapper.child(runtime.terminal.clone()).into_any_element()
+            }
+            PaneNode::Split {
+                id,
+                axis,
+                ratio,
+                first,
+                second,
+            } => {
+                let first_element = self.render_node(first, tab_id, shell.clone());
+                let second_element = self.render_node(second, tab_id, shell);
+                let ratio = model::clamp_ratio(*ratio);
+                let first_wrapper = div()
+                    .id(SharedString::from(format!("split-{}-first", id.short())))
+                    .flex_basis(relative(ratio))
+                    .flex_grow()
+                    .flex_shrink_0()
+                    .size_full()
+                    .child(first_element);
+                let second_wrapper = div()
+                    .id(SharedString::from(format!("split-{}-second", id.short())))
+                    .flex_basis(relative(1.0 - ratio))
+                    .flex_grow()
+                    .flex_shrink_0()
+                    .size_full()
+                    .child(second_element);
+                let mut container = div()
+                    .id(SharedString::from(format!("split-{}", id.short())))
+                    .size_full()
+                    .flex();
+                container = match axis {
+                    SplitAxis::Horizontal => container
+                        .flex_row()
+                        .child(first_wrapper.border_r_1().border_color(rgb(0x334155))),
+                    SplitAxis::Vertical => container
+                        .flex_col()
+                        .child(first_wrapper.border_b_1().border_color(rgb(0x334155))),
+                };
+                container.child(second_wrapper).into_any_element()
+            }
+        }
+    }
 }
 
 impl Render for WindowShell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.update_layout(window, cx);
         let shell = cx.entity();
+        if let Some(tab) = self.workspace.active_tab() {
+            window.set_window_title(tab.title());
+        }
         let mut root = div()
             .size_full()
             .flex()
             .flex_col()
             .capture_key_down(cx.listener(Self::on_key_down))
             .capture_key_up(cx.listener(Self::on_key_up))
-            .child(self.render_tab_bar(shell));
-        if let Some(terminal) = self.active_terminal_entity() {
-            root = root.child(div().flex_1().size_full().child(terminal));
+            .child(self.render_tab_bar(shell.clone()));
+        if let Some(tab) = self.workspace.active_tab() {
+            let content = self.render_node(tab.root(), tab.id(), shell);
+            root = root.child(div().flex_1().size_full().child(content));
         } else {
             let message = self
                 .status

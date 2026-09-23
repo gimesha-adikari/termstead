@@ -40,6 +40,7 @@ mod shell;
 use std::os::unix::process::CommandExt;
 
 mod vulkan_policy;
+use commands::Direction;
 use session_hub::SessionHubHandle as WorkerHandle;
 use shell::{WindowShell, model::PaneId};
 use vulkan_policy::{ExistingVulkanEnvironment, PolicyResolution};
@@ -559,12 +560,19 @@ pub struct AppArgs {
 #[derive(Clone, Debug)]
 pub(crate) enum TabAcceptanceAction {
     NewTab,
+    SplitRight,
+    SplitDown,
+    PaneNext,
+    PanePrevious,
+    PaneDirection(Direction),
+    Resize(Direction),
     NextTab,
     PreviousTab,
     Paste,
-    CloseActive,
+    ClosePane,
     CloseIndex(usize),
     Send { index: usize, text: String },
+    SendPane { index: usize, text: String },
     Wait(Duration),
     Dump(String),
     Exit,
@@ -580,10 +588,22 @@ pub(crate) fn parse_tab_acceptance_script(
             let action = raw.trim();
             match action {
                 "new" => Ok(TabAcceptanceAction::NewTab),
+                "split-right" => Ok(TabAcceptanceAction::SplitRight),
+                "split-down" => Ok(TabAcceptanceAction::SplitDown),
+                "pane-next" => Ok(TabAcceptanceAction::PaneNext),
+                "pane-prev" | "pane-previous" => Ok(TabAcceptanceAction::PanePrevious),
+                "pane-left" => Ok(TabAcceptanceAction::PaneDirection(Direction::Left)),
+                "pane-right" => Ok(TabAcceptanceAction::PaneDirection(Direction::Right)),
+                "pane-up" => Ok(TabAcceptanceAction::PaneDirection(Direction::Up)),
+                "pane-down" => Ok(TabAcceptanceAction::PaneDirection(Direction::Down)),
+                "resize-left" => Ok(TabAcceptanceAction::Resize(Direction::Left)),
+                "resize-right" => Ok(TabAcceptanceAction::Resize(Direction::Right)),
+                "resize-up" => Ok(TabAcceptanceAction::Resize(Direction::Up)),
+                "resize-down" => Ok(TabAcceptanceAction::Resize(Direction::Down)),
                 "next" => Ok(TabAcceptanceAction::NextTab),
                 "prev" | "previous" => Ok(TabAcceptanceAction::PreviousTab),
                 "paste" => Ok(TabAcceptanceAction::Paste),
-                "close" => Ok(TabAcceptanceAction::CloseActive),
+                "close" | "close-pane" => Ok(TabAcceptanceAction::ClosePane),
                 "exit" => Ok(TabAcceptanceAction::Exit),
                 _ if action == "dump" => Ok(TabAcceptanceAction::Dump("state".to_owned())),
                 _ if action.starts_with("wait:") => action[5..]
@@ -618,6 +638,26 @@ pub(crate) fn parse_tab_acceptance_script(
                         .next()
                         .ok_or_else(|| format!("missing text in acceptance action: {action:?}"))?;
                     Ok(TabAcceptanceAction::Send {
+                        index,
+                        text: text.replace("\\n", "\n"),
+                    })
+                }
+                _ if action.starts_with("send-pane:") => {
+                    let mut parts = action.splitn(3, ':');
+                    let _ = parts.next();
+                    let index = parts
+                        .next()
+                        .ok_or_else(|| {
+                            format!("missing pane index in acceptance action: {action:?}")
+                        })?
+                        .parse::<usize>()
+                        .map_err(|_| {
+                            format!("invalid pane index in acceptance action: {action:?}")
+                        })?;
+                    let text = parts
+                        .next()
+                        .ok_or_else(|| format!("missing text in acceptance action: {action:?}"))?;
+                    Ok(TabAcceptanceAction::SendPane {
                         index,
                         text: text.replace("\\n", "\n"),
                     })
@@ -840,6 +880,7 @@ impl TermsteadView {
         worker: WorkerHandle,
         pane_id: PaneId,
         initially_visible: bool,
+        initially_focused: bool,
         args: &AppArgs,
         benchmark: BenchmarkConfig,
         started: Instant,
@@ -887,7 +928,7 @@ impl TermsteadView {
             this.worker.send(this.pane_id, WorkerCommand::Focus(false));
         });
         view._subscriptions.extend([focus_in, blur]);
-        if initially_visible {
+        if initially_focused {
             view.focus.focus(window);
         }
         view.counters.snapshot_application();
@@ -909,7 +950,7 @@ impl TermsteadView {
         Ok(view)
     }
 
-    pub(crate) fn activate(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
+    pub(crate) fn show(&mut self) {
         if self.visible {
             return;
         }
@@ -917,27 +958,39 @@ impl TermsteadView {
         self.last_blink = Instant::now();
         self.worker
             .send(self.pane_id, WorkerCommand::SetVisible(true));
-        self.worker.send(self.pane_id, WorkerCommand::Focus(true));
-        self.focus.focus(window);
     }
 
-    pub(crate) fn acceptance_state(&self) -> (bool, Revision, GridSize) {
-        (self.visible, self.model.revision(), self.model.size())
-    }
-
-    pub(crate) fn deactivate(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+    pub(crate) fn hide(&mut self) {
         if !self.visible {
             return;
         }
         self.visible = false;
         self.worker
             .send(self.pane_id, WorkerCommand::SetVisible(false));
-        self.worker.send(self.pane_id, WorkerCommand::Focus(false));
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         if let Some(active) = self.active_clipboard_read.take() {
             active.cancellation.cancel();
         }
         self.ime = ImeState::default();
+    }
+
+    pub(crate) fn focus_terminal(&mut self, window: &mut Window) {
+        self.worker.send(self.pane_id, WorkerCommand::Focus(true));
+        self.focus.focus(window);
+    }
+
+    pub(crate) fn blur_terminal(&mut self) {
+        self.worker.send(self.pane_id, WorkerCommand::Focus(false));
+    }
+
+    pub(crate) fn cell_metrics(&self) -> Option<(f32, f32)> {
+        self.renderer
+            .metrics()
+            .map(|(cell_width, cell_height, _)| (cell_width, cell_height))
+    }
+
+    pub(crate) fn acceptance_state(&self) -> (bool, Revision, GridSize) {
+        (self.visible, self.model.revision(), self.model.size())
     }
 
     pub(crate) fn apply_updates(
@@ -1458,13 +1511,7 @@ impl Drop for TermsteadView {
 }
 
 impl Render for TermsteadView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
-        let title = if self.model.title().is_empty() {
-            "Termstead"
-        } else {
-            self.model.title()
-        };
-        window.set_window_title(title);
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         let entity = cx.entity();
         let terminal = canvas(
             |_bounds, _window, _cx| (),
@@ -1948,14 +1995,14 @@ fn run_with_args(args: AppArgs) -> Result<(), String> {
                         "TERMSTEAD_CLIPBOARD_TEST external_paste_repeat_scheduled count={count} delay_ms={delay_ms} interval_ms={}",
                         interval.as_millis()
                     );
-                    let clipboard_entity = terminal_entity.clone();
+                    let clipboard_shell = shell_entity.clone();
                     window
                         .spawn(cx, async move |cx| {
                             Timer::after(Duration::from_millis(delay_ms)).await;
                             for index in 0..count {
                                 let _ = cx.update(|window, cx| {
-                                    clipboard_entity
-                                        .update(cx, |view, cx| view.paste_clipboard(window, cx))
+                                    clipboard_shell
+                                        .update(cx, |shell, cx| shell.paste_active(window, cx))
                                 });
                                 if index + 1 < count {
                                     Timer::after(interval).await;
@@ -1967,13 +2014,13 @@ fn run_with_args(args: AppArgs) -> Result<(), String> {
                     eprintln!(
                         "TERMSTEAD_CLIPBOARD_TEST external_paste_scheduled delay_ms={delay_ms}"
                     );
-                    let clipboard_entity = terminal_entity.clone();
+                    let clipboard_shell = shell_entity.clone();
                     window
                         .spawn(cx, async move |cx| {
                             Timer::after(Duration::from_millis(delay_ms)).await;
                             let _ = cx.update(|window, cx| {
-                                clipboard_entity
-                                    .update(cx, |view, cx| view.paste_clipboard(window, cx))
+                                clipboard_shell
+                                    .update(cx, |shell, cx| shell.paste_active(window, cx))
                             });
                         })
                         .detach();
@@ -2213,5 +2260,30 @@ mod tests {
             TabAcceptanceAction::Dump(label) if label == "state"
         ));
         assert!(matches!(actions[7], TabAcceptanceAction::Exit));
+    }
+
+    #[test]
+    fn split_acceptance_script_uses_typed_pane_actions() {
+        let actions = parse_tab_acceptance_script(
+            "split-right,split-down,pane-next,pane-left,resize-right,send-pane:1:echo pane\\n,close-pane",
+        )
+        .expect("split acceptance script parses");
+
+        assert!(matches!(actions[0], TabAcceptanceAction::SplitRight));
+        assert!(matches!(actions[1], TabAcceptanceAction::SplitDown));
+        assert!(matches!(actions[2], TabAcceptanceAction::PaneNext));
+        assert!(matches!(
+            actions[3],
+            TabAcceptanceAction::PaneDirection(Direction::Left)
+        ));
+        assert!(matches!(
+            actions[4],
+            TabAcceptanceAction::Resize(Direction::Right)
+        ));
+        assert!(matches!(
+            &actions[5],
+            TabAcceptanceAction::SendPane { index: 1, text } if text == "echo pane\n"
+        ));
+        assert!(matches!(actions[6], TabAcceptanceAction::ClosePane));
     }
 }
