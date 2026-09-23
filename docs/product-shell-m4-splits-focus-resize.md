@@ -140,7 +140,47 @@ sessions, focus movement, layout resize, and collapse back to two panes. The
 run exited cleanly with no panic or runtime error. The complete stderr evidence
 is retained at `/tmp/termstead-m4-final.stderr` for the validation run.
 
-The smoke was run in the host's Wayland session (`wayland-0`); a live X11
-window and pixel screenshot capture were not performed in this environment.
+The primary smoke was run in the host's Wayland session (`wayland-0`); pixel
+screenshot capture was not performed in this environment. A separate X11
+smoke is recorded below.
 The M4 implementation made no changes to protocol, backend, renderer, input,
 clipboard, daemon, or dependency configuration.
+
+## Resource acceptance
+
+The external acceptance harness used the Wayland-only release artifact,
+`*intel_icd.json`, a two-second post-settle warmup, and a 30-second sampled
+window. All primary samples were at least 30 seconds. Values below are KiB;
+each process group is reported as RSS/PSS/private, and shell processes are
+diagnostic workload rather than product-core memory.
+
+| settled scenario | runs | actual seconds min/median/max | GUI | terminald | shells | product-core PSS | whole set RSS/PSS/private |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 tab / 1 pane | 5 | 30.253/30.325/30.533 | 32188/27262/27004 | 7416/5192/5176 | 8584/4494/4292 | 32454 | 48188/36948/36472 |
+| 1 tab / 4 visible panes | 5 | 30.415/30.500/30.657 | 33020/28210/28012 | 11624/9387/9372 | 34252/17772/17176 | 37597 | 78896/55369/54560 |
+| 4 visible panes + 6 inactive tabs / 10 sessions | 5 | 30.142/30.274/30.461 | 35288/30384/30136 | 22792/20556/20544 | 85680/43995/42948 | 50940 | 143760/94935/93628 |
+
+The 10-session split-heavy run retained one process-wide application
+transport/SessionHub path, 15 GUI threads, 23 daemon threads, and 10 shell
+children. The six inactive tabs stayed hidden; their settled ready/measure
+counters were unchanged, with no additional synchronization, paints, row
+rebuilds, cursor invalidations, or model updates. The four-pane CPU primary
+campaign had component medians of GUI 0.098%, daemon 0.033%, shell 0.000%; a
+single combined 0.522% sample did not reproduce in a second five-run campaign
+(all five rerun combined samples were 0.000%). The source and logs show no
+periodic pane/layout wake source. One-pane and ten-session component maxima
+were 0.066% and 0.033% respectively.
+
+The unchanged M3 product-core contract therefore remains met: GUI plus
+terminald, measured by sum(PSS), stays below the 70 MiB ceiling for all three
+scenarios. Whole-set RSS/PSS/private and child-shell values remain visible so
+shared mappings and workload cost are not hidden.
+
+## X11 smoke and session survival
+
+An X11-only release build was run on `DISPLAY=:0` with `WAYLAND_DISPLAY` and
+`XDG_SESSION_TYPE` unset. The same split-right, nested split-down, focus,
+resize, and close/collapse script exited successfully with three visible
+panes before collapse and no panic or runtime error. A private-daemon survival
+probe closed split views and then `termctl list` reported all three daemon
+sessions as `Running`, confirming pane close detaches without termination.
