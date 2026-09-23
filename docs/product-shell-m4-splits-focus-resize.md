@@ -145,7 +145,7 @@ The final Wayland smoke used the benchmark-only script
 dumps. It observed one tab, three independent visible pane entities and
 sessions, focus movement, layout resize, and collapse back to two panes. The
 run exited cleanly with no panic or runtime error. The complete stderr evidence
-is retained at `/tmp/termstead-m4-final.stderr` for the validation run.
+is retained at `/tmp/termstead-m4-final-fixed.stderr` for the validation run.
 
 The primary smoke was run in the host's Wayland session (`wayland-0`); pixel
 screenshot capture was not performed in this environment. A separate X11
@@ -207,5 +207,7 @@ An X11-only release build was run on `DISPLAY=:0` with `WAYLAND_DISPLAY` and
 `XDG_SESSION_TYPE` unset. The same split-right, nested split-down, focus,
 resize, and close/collapse script exited successfully with three visible
 panes before collapse and no panic or runtime error. A private-daemon survival
-probe closed split views and then `termctl list` reported all three daemon
-sessions as `Running`, confirming pane close detaches without termination.
+probe closed split views and then `termctl list` reported the original session
+and both split-created sessions as `Running`, confirming pane close detaches
+without termination. The final isolated probe exited the GUI with status 0
+and reported three `Running` sessions.
