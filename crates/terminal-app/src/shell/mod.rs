@@ -21,6 +21,19 @@ use model::{
     directional_pane, layout_panes,
 };
 
+const PANE_SEPARATOR: f32 = 1.0;
+const PANE_LAYOUT_MARGIN: f32 = 8.0;
+
+fn pane_minimums(cell_width: f32, cell_height: f32) -> (f32, f32) {
+    // GPUI flex borders and fractional layout rounding consume a small amount
+    // of the wrapper's size. Keep the terminal canvas at the requested
+    // 20-by-4 minimum after those decorations are applied.
+    (
+        cell_width * 20.0 + PANE_LAYOUT_MARGIN,
+        cell_height * 4.0 + PANE_LAYOUT_MARGIN,
+    )
+}
+
 struct PaneRuntime {
     session_id: SessionId,
     terminal: Entity<TermsteadView>,
@@ -541,7 +554,7 @@ impl WindowShell {
             AppCommand::FocusNextPane => self.focus_relative(1, window, cx),
             AppCommand::FocusPreviousPane => self.focus_relative(-1, window, cx),
             AppCommand::FocusPane(direction) => self.focus_directional(direction, window, cx),
-            AppCommand::ResizePane(direction, step) => self.resize_active(direction, step),
+            AppCommand::ResizePane(direction, step) => self.resize_active(direction, step, cx),
             AppCommand::Paste => {
                 if let Some(pane_id) = self.active_pane_id()
                     && let Some(runtime) = self.runtime_for_pane(pane_id)
@@ -603,13 +616,14 @@ impl WindowShell {
         }
     }
 
-    fn resize_active(&mut self, direction: Direction, step: ResizeStep) {
+    fn resize_active(&mut self, direction: Direction, step: ResizeStep, cx: &mut Context<Self>) {
         if let Some(pane_id) = self.active_pane_id()
             && self
                 .workspace
                 .resize_pane(pane_id, direction, step.ratio_delta())
         {
             self.pane_bounds.clear();
+            cx.notify();
         }
     }
 
@@ -884,18 +898,23 @@ impl WindowShell {
             f32::from(viewport.width),
             (f32::from(viewport.height) - 30.0).max(1.0),
         );
-        self.pane_bounds = layout_panes(
-            tab.root(),
-            bounds,
-            cell_width * 20.0,
-            cell_height * 4.0,
-            1.0,
-        )
-        .into_iter()
-        .collect();
+        let (min_width, min_height) = pane_minimums(cell_width, cell_height);
+        self.pane_bounds = layout_panes(tab.root(), bounds, min_width, min_height, PANE_SEPARATOR)
+            .into_iter()
+            .collect();
     }
 
-    fn render_node(&self, node: &PaneNode, tab_id: TabId, shell: Entity<Self>) -> AnyElement {
+    #[allow(clippy::too_many_arguments)]
+    fn render_node(
+        &self,
+        node: &PaneNode,
+        tab_id: TabId,
+        shell: Entity<Self>,
+        bounds: PaneRect,
+        min_width: f32,
+        min_height: f32,
+        separator: f32,
+    ) -> AnyElement {
         match node {
             PaneNode::Leaf(pane_id) => {
                 let Some(runtime) = self
@@ -931,9 +950,26 @@ impl WindowShell {
                 first,
                 second,
             } => {
-                let first_element = self.render_node(first, tab_id, shell.clone());
-                let second_element = self.render_node(second, tab_id, shell);
-                let ratio = model::clamp_ratio(*ratio);
+                let (first_bounds, second_bounds, ratio) =
+                    model::split_rect(bounds, *axis, *ratio, min_width, min_height, separator);
+                let first_element = self.render_node(
+                    first,
+                    tab_id,
+                    shell.clone(),
+                    first_bounds,
+                    min_width,
+                    min_height,
+                    separator,
+                );
+                let second_element = self.render_node(
+                    second,
+                    tab_id,
+                    shell,
+                    second_bounds,
+                    min_width,
+                    min_height,
+                    separator,
+                );
                 let first_wrapper = div()
                     .id(SharedString::from(format!("split-{}-first", id.short())))
                     .flex_basis(relative(ratio))
@@ -981,7 +1017,29 @@ impl Render for WindowShell {
             .capture_key_up(cx.listener(Self::on_key_up))
             .child(self.render_tab_bar(shell.clone()));
         if let Some(tab) = self.workspace.active_tab() {
-            let content = self.render_node(tab.root(), tab.id(), shell);
+            let (cell_width, cell_height) = self
+                .runtimes
+                .get(&tab.id())
+                .and_then(|runtime| runtime.panes.values().next())
+                .and_then(|pane| pane.terminal.read_with(cx, |view, _| view.cell_metrics()))
+                .unwrap_or((8.0, 16.0));
+            let viewport = window.viewport_size();
+            let bounds = PaneRect::new(
+                0.0,
+                30.0,
+                f32::from(viewport.width),
+                (f32::from(viewport.height) - 30.0).max(1.0),
+            );
+            let (min_width, min_height) = pane_minimums(cell_width, cell_height);
+            let content = self.render_node(
+                tab.root(),
+                tab.id(),
+                shell,
+                bounds,
+                min_width,
+                min_height,
+                PANE_SEPARATOR,
+            );
             root = root.child(div().flex_1().size_full().child(content));
         } else {
             let message = self

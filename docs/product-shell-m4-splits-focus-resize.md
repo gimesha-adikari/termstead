@@ -84,10 +84,17 @@ pane and retain the SessionHub visibility/backpressure behavior already used by
 Milestone 3. A pane click activates that stable `PaneId` before focus is moved.
 
 Every visible pane gets an independent recursive layout rectangle. Layout uses
-the terminal renderer's cell metrics, requests a 20-column by 4-row minimum
+the terminal renderer's cell metrics, enforces a 20-column by 4-row minimum
 when the available space permits, and degrades deterministically for smaller
-windows. Separators and the active-pane border are static; there are no shell
-timers, pollers, or additional invalidation streams.
+windows. The rendered split ratios use the same minimum-aware geometry as
+focus/layout calculations, and ratio changes explicitly invalidate the shell.
+Separators and the active-pane border are static; there are no shell timers,
+pollers, or additional invalidation streams.
+
+The active-pane distinction is currently a one-pixel border-color difference
+(blue for active, neutral for inactive), with no additional shape or text cue.
+This is a non-blocking accessibility follow-up for a later visual pass; focus,
+click routing, and terminal input remain semantically distinct.
 
 ## Acceptance hooks
 
@@ -156,20 +163,18 @@ diagnostic workload rather than product-core memory.
 
 | settled scenario | runs | actual seconds min/median/max | GUI | terminald | shells | product-core PSS | whole set RSS/PSS/private |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 tab / 1 pane | 5 | 30.253/30.325/30.533 | 32188/27262/27004 | 7416/5192/5176 | 8584/4494/4292 | 32454 | 48188/36948/36472 |
-| 1 tab / 4 visible panes | 5 | 30.415/30.500/30.657 | 33020/28210/28012 | 11624/9387/9372 | 34252/17772/17176 | 37597 | 78896/55369/54560 |
-| 4 visible panes + 6 inactive tabs / 10 sessions | 5 | 30.142/30.274/30.461 | 35288/30384/30136 | 22792/20556/20544 | 85680/43995/42948 | 50940 | 143760/94935/93628 |
+| 1 tab / 1 pane | 5 | 30.212/30.252/30.308 | 32052/27100/26940 | 7424/5181/5172 | 8616/4914/4556 | 32039 | 47936/36946/36412 |
+| 1 tab / 4 visible panes | 5 | 30.199/30.242/30.287 | 32772/27804/27644 | 11644/9401/9392 | 34444/18287/17184 | 37109 | 78804/55406/54124 |
+| 4 visible panes + 6 inactive tabs / 10 sessions | 5 | 30.671/30.694/30.743 | 35164/30169/30012 | 22796/20553/20544 | 86184/44428/42944 | 50722 | 144176/95153/93500 |
 
 The 10-session split-heavy run retained one process-wide application
 transport/SessionHub path, 15 GUI threads, 23 daemon threads, and 10 shell
 children. The six inactive tabs stayed hidden; their settled ready/measure
 counters were unchanged, with no additional synchronization, paints, row
-rebuilds, cursor invalidations, or model updates. The four-pane CPU primary
-campaign had component medians of GUI 0.098%, daemon 0.033%, shell 0.000%; a
-single combined 0.522% sample did not reproduce in a second five-run campaign
-(all five rerun combined samples were 0.000%). The source and logs show no
-periodic pane/layout wake source. One-pane and ten-session component maxima
-were 0.066% and 0.033% respectively.
+rebuilds, cursor invalidations, or model updates. Combined CPU medians were
+0.000% for all three scenarios; maxima were 0.264% (one pane), 0.033% (four
+panes), and 0.065% (ten sessions). The source and logs show no periodic
+pane/layout wake source.
 
 The unchanged M3 product-core contract therefore remains met: GUI plus
 terminald, measured by sum(PSS), stays below the 70 MiB ceiling for all three
@@ -183,6 +188,18 @@ stream. Its lifetime counters were 42 terminal paints, 182 row-cache rebuilds,
 and 8 window invalidations while the scripted split/focus/resize/close actions
 were active. These are active-scenario counters, not a claim of zero work
 during legitimate terminal cursor activity.
+
+Independent review found that the first implementation allowed a repeated
+resize to render a 5-column pane and did not explicitly invalidate the shell
+after changing a ratio. The focused correction now applies the same
+minimum-aware split geometry to the rendered flex ratios and notifies the shell
+after a successful resize. Post-fix probes reached 20 columns and 4 rows at
+the corresponding horizontal and vertical ratio limits.
+
+The dedicated split-pane clipboard probe also passed: with the right pane
+active, the first asynchronous PasteRequest targeted that pane's
+`PaneId`/`SessionId`; after previous-pane focus, the second request targeted
+the original pane. Clipboard payload bytes were not logged.
 
 ## X11 smoke and session survival
 
